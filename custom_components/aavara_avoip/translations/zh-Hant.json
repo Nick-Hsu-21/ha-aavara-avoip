@@ -1,0 +1,80 @@
+{
+  "config": {
+    "flow_title": "{name} ({host})",
+    "step": {
+      "user": {
+        "title": "連線至 Aavara PB9700 主控盒",
+        "description": "請輸入 PB9700 Master 主控盒的 IP 位址與通訊埠。",
+        "data": {
+          "host": "主控盒 IP 位址或主機名稱",
+          "http_port": "HTTP/HTTPS 連接埠",
+          "tcp_port": "TCP 即時推送控制埠",
+          "use_https": "使用 HTTPS 加密連線",
+          "matrix_source_mode": "Matrix 矩陣資料來源模式"
+        }
+      },
+      "reconfigure": {
+        "title": "重新設定 Aavara PB9700 主控盒",
+        "description": "更新連線 IP 或連接埠，不影響既有實體與自動化規則。",
+        "data": {
+          "host": "主控盒 IP 位址或主機名稱",
+          "http_port": "HTTP/HTTPS 連接埠",
+          "tcp_port": "TCP 即時推送控制埠",
+          "use_https": "使用 HTTPS 加密連線",
+          "matrix_source_mode": "Matrix 矩陣資料來源模式"
+        }
+      },
+      "discovery_confirm": {
+        "title": "已探索到 Aavara PB9700 主控盒",
+        "description": "在區網內發現 {name}。是否立即將 Aavara PB9700 Master ({host}) 加入 Home Assistant？"
+      }
+    },
+    "error": {
+      "cannot_connect": "無法連線至 PB9700 主控盒，請確認 IP 與網路。",
+      "invalid_response": "主控盒 /cgi-bin/api.cgi/system 回傳格式不正確。",
+      "unknown": "發生未預期的錯誤。"
+    },
+    "abort": {
+      "already_configured": "此 Aavara PB9700 主控盒已新增過。",
+      "cannot_connect": "無法連線至探索到的 PB9700 主控盒。",
+      "reconfigure_successful": "重新設定已成功套用。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Aavara PB9700 進階選項",
+        "description": "設定雙矩陣資料來源模式、輪詢校準間隔與即時影像預覽。",
+        "data": {
+          "matrix_source_mode": "Matrix 矩陣資料來源模式",
+          "poll_interval": "背景校準輪詢間隔（秒）",
+          "mjpeg_port": "MJPEG 影像預覽埠",
+          "audio_port": "TX HTTP 音訊串流埠",
+          "enable_cameras": "啟用節點 MJPEG 即時影像實體",
+          "enable_audio_services": "啟用 Dante / AES67 / Yamaha / Bose 進階音訊服務",
+          "rotate_audio_secret": "輪換外部喇叭音訊簽章金鑰"
+        }
+      }
+    }
+  },
+  "selector": {
+    "matrix_source_mode": {
+      "options": {
+        "follow_device": "跟隨主控盒設定（雙向即時同步）",
+        "traditional": "強制使用傳統 Matrix Setup / CSV",
+        "dante_av": "強制使用 Dante AV Routing"
+      }
+    }
+  },
+  "entity": {
+    "select": {
+      "matrix_data_source": {
+        "name": "作用中 Matrix 資料來源",
+        "state": {
+          "traditional": "Matrix Setup / CSV",
+          "dante_av": "Dante AV 路由"
+        }
+      }
+    }
+  }
+}

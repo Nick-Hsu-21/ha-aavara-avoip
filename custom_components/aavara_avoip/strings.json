@@ -1,0 +1,80 @@
+{
+  "config": {
+    "flow_title": "{name} ({host})",
+    "step": {
+      "user": {
+        "title": "Connect to Aavara PB9700 Master Controller",
+        "description": "Enter the IP address and ports of your PB9700 Master Controller.",
+        "data": {
+          "host": "Master IP Address or Hostname",
+          "http_port": "HTTP/HTTPS Port",
+          "tcp_port": "TCP Push Control Port",
+          "use_https": "Use HTTPS",
+          "matrix_source_mode": "Matrix Data Source Mode"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Aavara PB9700 Controller",
+        "description": "Update connection details without removing existing devices or entities.",
+        "data": {
+          "host": "Master IP Address or Hostname",
+          "http_port": "HTTP/HTTPS Port",
+          "tcp_port": "TCP Push Control Port",
+          "use_https": "Use HTTPS",
+          "matrix_source_mode": "Matrix Data Source Mode"
+        }
+      },
+      "discovery_confirm": {
+        "title": "Discovered Aavara PB9700 Master",
+        "description": "Found {name} on the network. Do you want to add Aavara PB9700 Master ({host}) to Home Assistant?"
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the PB9700 Master Controller.",
+      "invalid_response": "Controller responded with unexpected data from /cgi-bin/api.cgi/system.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Aavara PB9700 controller is already configured.",
+      "cannot_connect": "Failed to connect to the discovered PB9700 Master Controller.",
+      "reconfigure_successful": "Reconfiguration was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Aavara PB9700 Options",
+        "description": "Configure Dual-Matrix data source behavior, polling interval, and MJPEG previews.",
+        "data": {
+          "matrix_source_mode": "Matrix Data Source Mode",
+          "poll_interval": "Reconciliation Poll Interval (seconds)",
+          "mjpeg_port": "MJPEG Snapshot/Stream Port",
+          "audio_port": "TX HTTP Audio Stream Port",
+          "enable_cameras": "Enable Live MJPEG Camera Entities",
+          "enable_audio_services": "Enable Dante / AES67 / Yamaha / Bose Services",
+          "rotate_audio_secret": "Rotate External Speaker Audio Signing Secret"
+        }
+      }
+    }
+  },
+  "selector": {
+    "matrix_source_mode": {
+      "options": {
+        "follow_device": "Follow Master Box Setting (Bidirectional Sync)",
+        "traditional": "Traditional Matrix Setup / CSV Only",
+        "dante_av": "Dante AV Routing Only"
+      }
+    }
+  },
+  "entity": {
+    "select": {
+      "matrix_data_source": {
+        "name": "Active Matrix Data Source",
+        "state": {
+          "traditional": "Matrix Setup / CSV",
+          "dante_av": "Dante AV Routing"
+        }
+      }
+    }
+  }
+}

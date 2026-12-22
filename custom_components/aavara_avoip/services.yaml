@@ -1,0 +1,434 @@
+send_cec:
+  name: Send HDMI-CEC Command
+  description: Dispatch an HDMI-CEC command or raw hex frame to a receiver or local node.
+  fields:
+    target:
+      name: Target Node
+      description: Receiver IP address, RX label (e.g. RX1), device name, or "local".
+      required: true
+      example: "192.168.0.228"
+      selector:
+        text:
+    action:
+      name: CEC Action or Raw Frame
+      description: Standard action (power_on_tv, standby, on, off) or colon-separated CEC hex frame.
+      required: true
+      example: "power_on_tv"
+      selector:
+        text:
+
+send_ir:
+  name: Send Infrared (IR) Command
+  description: Transmit stored IR key (IRSS) or raw hex Pronto/IR data via an Aavara node.
+  fields:
+    target:
+      name: Target Node
+      description: Target IP, RX label, or "local".
+      required: true
+      example: "192.168.0.228"
+      selector:
+        text:
+    key:
+      name: Stored IR Key (IRSS)
+      description: Key stored on Master via aavara_json_ctrl pset/pget (optional if code is provided).
+      required: false
+      example: "tv_mute"
+      selector:
+        text:
+    code:
+      name: Raw IR Code
+      description: Raw space-separated IR timing/hex payload (optional if key is provided).
+      required: false
+      selector:
+        text:
+
+send_rs232:
+  name: Send RS-232 Serial Command
+  description: Transmit ASCII or HEX RS-232 payload through a PB9700 node's serial port.
+  fields:
+    target:
+      name: Target IP or RX
+      required: true
+      example: "192.168.0.228"
+      selector:
+        text:
+    data:
+      name: Payload Data
+      required: true
+      example: "PWR ON"
+      selector:
+        text:
+    code_type:
+      name: Encoding
+      required: false
+      default: "a"
+      selector:
+        select:
+          options:
+            - label: "ASCII (a)"
+              value: "a"
+            - label: "HEX (h)"
+              value: "h"
+
+send_osd:
+  name: Display or Clear OSD Text
+  description: Show a message on screen (or send "OFF" / empty string to clear OSD).
+  fields:
+    target:
+      name: Target IP or RX
+      required: true
+      example: "192.168.0.228"
+      selector:
+        text:
+    text:
+      name: OSD Text
+      required: false
+      default: "OFF"
+      example: "Conference Room Ready"
+      selector:
+        text:
+
+switch_discrete:
+  name: Switch Discrete Matrix Layer
+  description: Independently route Video, Audio, USB, RS-232, IR, CEC, or All layers on an RX.
+  fields:
+    rx:
+      name: Target RX (IP, RXn, or Name)
+      required: true
+      example: "RX1"
+      selector:
+        text:
+    channel:
+      name: TX Channel (e.g. 0001 or 1)
+      required: true
+      example: "0002"
+      selector:
+        text:
+    layer:
+      name: Service Layer
+      required: true
+      default: "video"
+      selector:
+        select:
+          options:
+            - all
+            - video
+            - audio
+            - usb
+            - serial
+            - ir
+            - cec
+
+set_matrix_source:
+  name: Switch Active Matrix Data Source
+  description: Atomically switch active single data source between Matrix Setup/CSV and Dante AV.
+  fields:
+    source:
+      name: Data Source
+      required: true
+      default: "traditional"
+      selector:
+        select:
+          options:
+            - label: "Traditional Matrix Setup / CSV"
+              value: "traditional"
+            - label: "Dante AV Routing"
+              value: "dante_av"
+
+dante_subscribe:
+  name: Dante Channel Subscribe
+  description: Route a Dante TX channel (or comma-separated specs) to a Dante RX device.
+  fields:
+    rx_device:
+      name: Dante RX Device Name or ID
+      required: true
+      example: "Aavara-RX-1"
+      selector:
+        text:
+    specs:
+      name: Multi-Channel Specs (optional)
+      description: Comma-separated rxIdx:txDev:txCh specs (e.g. 1:TX1:01,2:TX1:02,3:TX1:Video).
+      required: false
+      selector:
+        text:
+    rx_channel:
+      name: RX Channel Index
+      required: false
+      default: "1"
+      selector:
+        text:
+    tx_device:
+      name: Dante TX Device Name
+      required: false
+      example: "Aavara-TX-1"
+      selector:
+        text:
+    tx_channel:
+      name: TX Channel Name
+      required: false
+      example: "01"
+      selector:
+        text:
+
+set_dante_name:
+  name: Rename Dante Device or Channel
+  description: Update the device name or TX/RX channel label on a Dante unit.
+  fields:
+    device:
+      name: Dante Device Name or ID
+      required: true
+      selector:
+        text:
+    new_name:
+      name: New Name (blank restores default)
+      required: false
+      default: ""
+      selector:
+        text:
+    ch_type:
+      name: Channel Direction (omit to rename device)
+      required: false
+      selector:
+        select:
+          options:
+            - tx
+            - rx
+    channel:
+      name: Channel Index (required if ch_type set)
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+
+yamaha_fader:
+  name: Yamaha DM/TF Fader Level
+  description: Adjust fader level on a linked Yamaha DM/TF console via PB9700 Master.
+  fields:
+    family:
+      name: Console Family
+      default: "dm"
+      selector:
+        select:
+          options: ["dm", "tf"]
+    channel:
+      name: Channel
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 128
+    level:
+      name: Level (dB * 100 or console value)
+      required: true
+      example: -10.0
+      selector:
+        number:
+          min: -138
+          max: 10
+          step: 0.5
+
+yamaha_mute:
+  name: Yamaha DM/TF Channel Mute
+  description: Mute or unmute a channel on a linked Yamaha DM/TF console via PB9700 Master.
+  fields:
+    family:
+      name: Console Family
+      default: "dm"
+      selector:
+        select:
+          options: ["dm", "tf"]
+    channel:
+      name: Channel
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 128
+    mute:
+      name: Mute
+      required: true
+      default: true
+      selector:
+        boolean:
+
+bose_gain:
+  name: Bose ControlSpace Gain
+  description: Set channel gain level on a linked Bose ControlSpace DSP module via PB9700 Master.
+  fields:
+    module:
+      name: DSP Module Name
+      required: true
+      default: "Zone1"
+      selector:
+        text:
+    index:
+      name: Channel Index
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+    value:
+      name: Gain Value
+      required: true
+      selector:
+        number:
+          min: -60
+          max: 12
+          step: 0.5
+
+bose_mute:
+  name: Bose ControlSpace Mute
+  description: Mute or unmute a channel on a linked Bose ControlSpace DSP module via PB9700 Master.
+  fields:
+    module:
+      name: DSP Module Name
+      required: true
+      default: "Zone1"
+      selector:
+        text:
+    index:
+      name: Channel Index
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+    mute:
+      name: Mute
+      required: true
+      default: true
+      selector:
+        boolean:
+
+bose_preset:
+  name: Recall Bose ControlSpace Preset
+  description: Recall a stored parameter set or preset on a linked Bose ControlSpace DSP via PB9700 Master.
+  fields:
+    preset:
+      name: Preset Name or ID
+      required: true
+      selector:
+        text:
+
+play_follow_audio:
+  name: Play Follow-RX Audio on External Speaker
+  description: Push a persistent Follow-RX MP3 proxy stream matching the receiver's active TX channel to a LAN speaker (Sonos / Google Cast / AirPlay).
+  fields:
+    rx:
+      name: Source Receiver (IP, RXn, or Name)
+      required: true
+      example: "RX1"
+      selector:
+        text:
+    target_media_player:
+      name: Target External Speaker
+      required: true
+      selector:
+        entity:
+          domain: media_player
+    follow:
+      name: Follow Channel Mode
+      required: false
+      default: "audio"
+      selector:
+        select:
+          options:
+            - label: "Audio Channel (Breakaway aware)"
+              value: "audio"
+            - label: "Video Channel"
+              value: "video"
+
+signage_alert:
+  name: Trigger Digital Signage Banner
+  description: Display a welcome or emergency evacuation banner (or Edge/Master layout hash) on PB9700 receivers with PiP Shared Memory coexistence.
+  fields:
+    targets:
+      name: Target Receiver(s)
+      description: Comma-separated RX IPs or "all".
+      required: false
+      default: "all"
+      selector:
+        text:
+    preset:
+      name: Banner Preset
+      required: false
+      default: "welcome"
+      selector:
+        select:
+          options:
+            - label: "Welcome Banner"
+              value: "welcome"
+            - label: "Emergency Evacuation"
+              value: "evacuation"
+            - label: "Info Notice"
+              value: "info"
+    text:
+      name: Banner Text
+      required: false
+      default: "WELCOME TO AAVARA AV OVER IP"
+      selector:
+        text:
+    ttl_sec:
+      name: Auto-Expire Duration (seconds)
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 86400
+    hash:
+      name: Pre-rendered Layout Hash (optional)
+      required: false
+      selector:
+        text:
+    src_ip:
+      name: Pull Source IP (optional)
+      required: false
+      selector:
+        text:
+    src_port:
+      name: Pull Source Port (optional)
+      required: false
+      default: 80
+      selector:
+        number:
+          min: 1
+          max: 65535
+
+signage_clear:
+  name: Clear Digital Signage Overlay
+  description: Clear active Digital Signage overlays on target receivers without interrupting active PiP windows.
+  fields:
+    targets:
+      name: Target Receiver(s)
+      description: Comma-separated RX IPs or "all".
+      required: false
+      default: "all"
+      selector:
+        text:
+
+signage_alpha:
+  name: Set Digital Signage Opacity (Alpha 0-31)
+  description: Adjust global Digital Signage transparency (0 = transparent, 31 = opaque).
+  fields:
+    targets:
+      name: Target Receiver(s)
+      required: false
+      default: "all"
+      selector:
+        text:
+    alpha:
+      name: Global Alpha
+      required: true
+      default: 31
+      selector:
+        number:
+          min: 0
+          max: 31

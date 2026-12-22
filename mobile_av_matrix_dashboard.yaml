@@ -1,0 +1,111 @@
+# Mobile-Friendly AV Matrix Dashboard for Home Assistant App
+# Contains BOTH:
+#   View 1: Zero-Config Dedicated Custom Card (`custom:aavara-av-matrix-card`)
+#   View 2: Method 2 Pure Built-In Cards (`picture-entity` Tap-to-Switch + Hold-for-Live-MJPEG)
+
+title: Aavara AV Matrix
+views:
+  # ============================================================================
+  # View 1: Dedicated Custom Card (Auto-registered by integration v1.1.0+)
+  # Auto-discovers every TX/RX camera, RX media_player, breakaway selects & scenes.
+  # ============================================================================
+  - title: AV Matrix (自訂卡片)
+    path: av-matrix-card
+    icon: mdi:view-grid-plus
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:aavara-av-matrix-card
+            title: Aavara AV Matrix
+            preview_mode: live       # live (default MJPEG) or snapshot (low bandwidth)
+            refresh_interval: 5      # snapshot refresh interval when snapshot mode is active
+            show_scenes: true
+            show_breakaway: true
+
+  # ============================================================================
+  # View 2: Method 2 Built-In HA Cards (Requires packages/aavara_tap_to_switch.yaml)
+  # Tap any TX MJPEG card -> routes to selected RX; Long-press -> Live MJPEG popup!
+  # ============================================================================
+  - title: 內建點選矩陣 (方式 2)
+    path: av-matrix-yaml
+    icon: mdi:video-switch
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        title: 1. 選擇目標螢幕 (RX) 與切換層
+        cards:
+          - type: entities
+            entities:
+              - entity: input_select.aavara_target_rx
+                name: 目標顯示器 (Target RX)
+              - entity: input_select.aavara_switch_layer
+                name: 切換層 (All / Video / Audio / USB)
+
+      - type: grid
+        title: 2. 點選 TX 畫面立即切換 (長按開啟即時串流)
+        cards:
+          - type: picture-entity
+            entity: camera.ps5_video_preview
+            name: TX1 · PS5 (點擊切台)
+            camera_view: auto
+            show_state: false
+            tap_action:
+              action: perform-action
+              perform_action: script.aavara_switch_selected_rx
+              data:
+                source_name: "0001: PS5"
+            hold_action:
+              action: more-info
+
+          - type: picture-entity
+            entity: camera.dian_nao_video_preview
+            name: TX2 · 電腦 (點擊切台)
+            camera_view: auto
+            show_state: false
+            tap_action:
+              action: perform-action
+              perform_action: script.aavara_switch_selected_rx
+              data:
+                source_name: "0002: 電腦"
+            hold_action:
+              action: more-info
+
+          - type: picture-entity
+            entity: camera.mediaplayer_video_preview
+            name: TX3 · MediaPlayer (點擊切台)
+            camera_view: auto
+            show_state: false
+            tap_action:
+              action: perform-action
+              perform_action: script.aavara_switch_selected_rx
+              data:
+                source_name: "0003: MediaPlayer"
+            hold_action:
+              action: more-info
+
+      - type: grid
+        title: 3. 顯示端狀態確認與 CEC 電源 (RX)
+        cards:
+          - type: vertical-stack
+            cards:
+              - type: picture-entity
+                entity: camera.ke_ting_dian_shi_video_preview
+                name: 客廳電視即時畫面
+                camera_view: auto
+                show_state: false
+              - type: media-control
+                entity: media_player.ke_ting_dian_shi
+
+          - type: vertical-stack
+            cards:
+              - type: picture-entity
+                entity: camera.bedroom_tv_video_preview
+                name: Bedroom TV 即時畫面
+                camera_view: auto
+                show_state: false
+              - type: media-control
+                entity: media_player.bedroom_tv

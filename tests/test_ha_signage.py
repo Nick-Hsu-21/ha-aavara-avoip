@@ -1,0 +1,232 @@
+"""Validation tests for Home Assistant Aavara PB9700 v1.4.0 Digital Signage support."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+import py_compile
+import sys
+import types
+from unittest.mock import AsyncMock
+
+import pytest
+
+HA_ROOT = Path(__file__).resolve().parents[1]
+COMP_DIR = HA_ROOT / "custom_components" / "aavara_avoip"
+
+
+def _install_ha_stubs() -> None:
+    """Install lightweight Home Assistant module stubs for isolated unit tests."""
+    if "homeassistant" in sys.modules:
+        return
+
+    ha_mod = types.ModuleType("homeassistant")
+    ha_const = types.ModuleType("homeassistant.const")
+
+    class _Platform:
+        MEDIA_PLAYER = "media_player"
+        SELECT = "select"
+        CAMERA = "camera"
+        SCENE = "scene"
+        SENSOR = "sensor"
+        BINARY_SENSOR = "binary_sensor"
+        SWITCH = "switch"
+        NUMBER = "number"
+        BUTTON = "button"
+
+    class _EntityCategory:
+        CONFIG = "config"
+        DIAGNOSTIC = "diagnostic"
+
+    ha_const.Platform = _Platform
+    ha_const.EntityCategory = _EntityCategory
+    ha_const.CONF_HOST = "host"
+    ha_const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
+
+    sys.modules["homeassistant"] = ha_mod
+    sys.modules["homeassistant.const"] = ha_const
+
+    for sub in (
+        "homeassistant.components",
+        "homeassistant.components.binary_sensor",
+        "homeassistant.components.button",
+        "homeassistant.config_entries",
+        "homeassistant.core",
+        "homeassistant.exceptions",
+        "homeassistant.helpers",
+        "homeassistant.helpers.device_registry",
+        "homeassistant.helpers.entity",
+        "homeassistant.helpers.entity_platform",
+        "homeassistant.helpers.update_coordinator",
+        "homeassistant.helpers.aiohttp_client",
+    ):
+        m = types.ModuleType(sub)
+        m.__path__ = []
+        sys.modules[sub] = m
+
+    class _BinarySensorEntity:
+        pass
+
+    class _ButtonEntity:
+        pass
+
+    class _Entity:
+        pass
+
+    class _BinarySensorDeviceClass:
+        CONNECTIVITY = "connectivity"
+
+    class _CoordEntity:
+        def __init__(self, coordinator) -> None:
+            self.coordinator = coordinator
+
+        @classmethod
+        def __class_getitem__(cls, _item):
+            return cls
+
+    class _DataUpdateCoord:
+        @classmethod
+        def __class_getitem__(cls, _item):
+            return cls
+
+    sys.modules["homeassistant.components.binary_sensor"].BinarySensorEntity = _BinarySensorEntity
+    sys.modules["homeassistant.components.binary_sensor"].BinarySensorDeviceClass = _BinarySensorDeviceClass
+    sys.modules["homeassistant.components.button"].ButtonEntity = _ButtonEntity
+    sys.modules["homeassistant.config_entries"].ConfigEntry = object
+    sys.modules["homeassistant.core"].HomeAssistant = object
+    sys.modules["homeassistant.exceptions"].HomeAssistantError = Exception
+    sys.modules["homeassistant.helpers.device_registry"].CONNECTION_NETWORK_MAC = "mac"
+    sys.modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
+    sys.modules["homeassistant.helpers.entity"].Entity = _Entity
+    sys.modules["homeassistant.helpers.entity"].DeviceInfo = dict
+    sys.modules["homeassistant.helpers.entity_platform"].AddEntitiesCallback = object
+    sys.modules["homeassistant.helpers.update_coordinator"].CoordinatorEntity = _CoordEntity
+    sys.modules["homeassistant.helpers.update_coordinator"].DataUpdateCoordinator = _DataUpdateCoord
+    sys.modules["homeassistant.helpers.update_coordinator"].UpdateFailed = Exception
+
+    if "aiohttp" not in sys.modules:
+        aio = types.ModuleType("aiohttp")
+        aio.ClientError = Exception
+        aio.ClientSession = object
+        aio.ClientTimeout = lambda **kw: kw
+        sys.modules["aiohttp"] = aio
+
+
+def _load_pkg_module(mod_name: str):
+    _install_ha_stubs()
+    pkg_name = "custom_components.aavara_avoip"
+    if "custom_components" not in sys.modules:
+        cc = types.ModuleType("custom_components")
+        cc.__path__ = [str(HA_ROOT / "custom_components")]
+        sys.modules["custom_components"] = cc
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(COMP_DIR)]
+        sys.modules[pkg_name] = pkg
+
+    full_name = f"{pkg_name}.{mod_name}"
+    if full_name in sys.modules:
+        return sys.modules[full_name]
+    spec = importlib.util.spec_from_file_location(full_name, COMP_DIR / f"{mod_name}.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_all_ha_python_files_compile_cleanly() -> None:
+    for py_file in sorted(COMP_DIR.glob("*.py")):
+        py_compile.compile(str(py_file), doraise=True)
+
+
+def test_manifest_and_services_yaml_v140() -> None:
+    manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == "1.4.0"
+    assert manifest["domain"] == "aavara_avoip"
+
+    services_text = (COMP_DIR / "services.yaml").read_text(encoding="utf-8")
+    for svc in ("signage_alert:", "signage_clear:", "signage_alpha:"):
+        assert svc in services_text
+
+
+def test_signage_models_client_and_sensor() -> None:
+    const = _load_pkg_module("const")
+    assert const.SERVICE_SIGNAGE_ALERT == "signage_alert"
+    assert const.SERVICE_SIGNAGE_CLEAR == "signage_clear"
+    assert const.SERVICE_SIGNAGE_ALPHA == "signage_alpha"
+
+    models = _load_pkg_module("models")
+    rx = models.ReceiverNode(
+        key="rx_1",
+        rx_id="1",
+        rx_label="RX1",
+        name="Lobby Display",
+        ip="192.168.0.229",
+        signage_running=True,
+        signage_pip_active=True,
+        signage_pip_coexist=True,
+        signage_layout_hash="c7852cc0d578a416",
+        signage_video_mode="fullscreen_overlay",
+    )
+    data = models.CoordinatorData(receivers={"rx_1": rx}, signage_active_count=1)
+    assert data.signage_active_count == 1
+    assert rx.signage_pip_coexist is True
+
+    client_mod = _load_pkg_module("client")
+    api = client_mod.AavaraApiClient(session=object(), host="192.168.0.11")
+    api._api_get = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "ok": True,
+            "data": {
+                "rx": {
+                    "192.168.0.229": {
+                        "running": True,
+                        "pip_active": True,
+                        "pip_coexist": True,
+                        "layout_hash": "quick_banner",
+                    }
+                }
+            },
+        }
+    )
+    api._api_post = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
+
+    async def _exercise() -> None:
+        st = await api.async_get_signage_status()
+        assert st["rx"]["192.168.0.229"]["pip_coexist"] is True
+        await api.async_signage_alert("192.168.0.229", preset="evacuation", text="EXIT", ttl_sec=30)
+        api._api_post.assert_awaited_with(
+            "signage/alert",
+            {"targets": "192.168.0.229", "preset": "evacuation", "text": "EXIT", "ttl_sec": 30},
+        )
+        await api.async_signage_alpha("all", alpha=99)
+        api._api_post.assert_awaited_with("signage/alpha", {"targets": "all", "alpha": 31})
+        await api.async_signage_clear("all")
+        api._api_post.assert_awaited_with("signage/clear", {"targets": "all"})
+
+    asyncio.run(_exercise())
+
+    entity_mod = _load_pkg_module("entity")
+    _ = entity_mod
+    bin_mod = _load_pkg_module("binary_sensor")
+
+    class _FakeEntry:
+        entry_id = "entry_test"
+        unique_id = None
+
+    class _FakeCoord:
+        entry = _FakeEntry()
+
+        def __init__(self, d):
+            self.data = d
+
+    sensor = bin_mod.AavaraReceiverSignageActiveSensor(_FakeCoord(data), "rx_1")
+    assert sensor.is_on is True
+    assert sensor.extra_state_attributes == {
+        "pip_active": True,
+        "pip_coexist": True,
+        "layout_hash": "c7852cc0d578a416",
+        "video_mode": "fullscreen_overlay",
+    }

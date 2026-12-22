@@ -1,0 +1,51 @@
+blueprint:
+  name: Aavara PB9700 - Scene Recall with Display Power & OSD
+  description: Power on target receivers, recall an Aavara scene, and display an optional welcome OSD message.
+  domain: automation
+  input:
+    trigger_entity:
+      name: Trigger Switch / Input Button
+      selector:
+        entity: {}
+    target_scene:
+      name: Aavara Scene Entity
+      selector:
+        entity:
+          domain: scene
+          integration: aavara_avoip
+    osd_target:
+      name: Optional OSD Target (IP or RX1, leave blank to skip)
+      default: ""
+      selector:
+        text: {}
+    osd_message:
+      name: Welcome OSD Message
+      default: "Room AV Ready"
+      selector:
+        text: {}
+
+mode: single
+trigger:
+  - platform: state
+    entity_id: !input trigger_entity
+action:
+  - service: scene.turn_on
+    target:
+      entity_id: !input target_scene
+  - variables:
+      t: !input osd_target
+      m: !input osd_message
+  - if:
+      - condition: template
+        value_template: "{{ t | length > 0 }}"
+    then:
+      - service: aavara_avoip.send_osd
+        data:
+          target: "{{ t }}"
+          text: "{{ m }}"
+      - delay:
+          seconds: 6
+      - service: aavara_avoip.send_osd
+        data:
+          target: "{{ t }}"
+          text: "OFF"

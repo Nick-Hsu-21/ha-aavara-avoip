@@ -1,0 +1,69 @@
+# Aavara PB9700 Method 2 Package (Pure Built-In Home Assistant Helpers & Script)
+# Save to: /config/packages/aavara_tap_to_switch.yaml
+# Enable packages in /config/configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Then replace the `options` below with your actual RX names shown in
+# Settings -> Devices & Services -> Aavara PB9700 AV over IP (media_player entity IDs without `media_player.`).
+
+input_select:
+  aavara_target_rx:
+    name: Aavara 目標顯示器 (Target RX)
+    icon: mdi:television
+    # 請修改為您現場實際的 RX media_player 名稱（不含 `media_player.` 前綴）
+    options:
+      - ke_ting_dian_shi
+      - bedroom_tv
+      - meeting_room_tv
+
+  aavara_switch_layer:
+    name: Aavara 切換層 (Routing Layer)
+    icon: mdi:layers-triple
+    options:
+      - All
+      - Video
+      - Audio
+      - USB
+    initial: All
+
+script:
+  aavara_switch_selected_rx:
+    alias: Aavara Tap-to-Switch Selected RX
+    icon: mdi:video-switch
+    mode: queued
+    max: 5
+    fields:
+      source_name:
+        name: Source Option Name
+        description: "Exact TX label from media_player source_list (e.g. '0001: PS5' or Dante TX name)"
+        required: true
+        example: "0001: PS5"
+        selector:
+          text:
+    sequence:
+      - variables:
+          rx_slug: "{{ states('input_select.aavara_target_rx') }}"
+          layer: "{{ states('input_select.aavara_switch_layer') }}"
+          mp_entity: "media_player.{{ rx_slug }}"
+          layer_entity: >-
+            {% if layer == 'Video' %}select.{{ rx_slug }}_video_source
+            {% elif layer == 'Audio' %}select.{{ rx_slug }}_audio_source
+            {% elif layer == 'USB' %}select.{{ rx_slug }}_usb_source
+            {% else %}{% endif %}
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ layer == 'All' or layer_entity == '' }}"
+            sequence:
+              - action: media_player.select_source
+                target:
+                  entity_id: "{{ mp_entity }}"
+                data:
+                  source: "{{ source_name }}"
+        default:
+          - action: select.select_option
+            target:
+              entity_id: "{{ layer_entity }}"
+            data:
+              option: "{{ source_name }}"

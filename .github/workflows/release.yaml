@@ -1,0 +1,38 @@
+name: Build Offline Release Asset
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  package-zip:
+    name: Package aavara_avoip_ha_driver.zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches manifest.json version
+        run: |
+          python3 -c "
+          import json, os, pathlib
+          tag = os.environ['GITHUB_REF_NAME'].lstrip('v')
+          ver = json.loads(pathlib.Path('custom_components/aavara_avoip/manifest.json').read_text(encoding='utf-8'))['version']
+          assert tag == ver, f'Release tag {tag} does not match manifest.json version {ver}'
+          print(f'Verified release version {ver}')
+          "
+
+      - name: Build compact air-gapped ZIP
+        run: |
+          zip -r -9 aavara_avoip_ha_driver.zip \
+            README.md LICENSE custom_components/ blueprints/ packages/ www/ \
+            -x "*/__pycache__/*" "*.pyc" "*/.DS_Store"
+
+      - name: Upload ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" aavara_avoip_ha_driver.zip --clobber

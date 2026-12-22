@@ -1,0 +1,60 @@
+# Example Lovelace Dashboard Card for Aavara PB9700 AV over IP
+# Replace entity IDs with your actual discovered Master / TX / RX entity names.
+title: AV over IP Matrix Control
+views:
+  - title: Matrix Overview
+    path: av-matrix
+    icon: mdi:video-switch
+    cards:
+      - type: entities
+        title: Master Matrix Controller
+        entities:
+          - entity: select.aavara_pb9700_master_active_matrix_data_source
+            name: Matrix Data Source (CSV vs Dante)
+          - entity: switch.aavara_pb9700_master_dante_independent_audio_breakaway
+            name: Dante Independent Audio Breakaway
+          - entity: binary_sensor.aavara_pb9700_master_tcp_push_link
+            name: Real-Time Push Link (TCP 5800)
+          - entity: sensor.aavara_pb9700_master_tx_nodes
+          - entity: sensor.aavara_pb9700_master_rx_nodes
+          - entity: button.aavara_pb9700_master_refresh_topology
+
+      - type: horizontal-stack
+        cards:
+          - type: button
+            entity: scene.scene_1
+            name: Scene 1 (All Meeting)
+            icon: mdi:presentation
+            tap_action:
+              action: call-service
+              service: scene.turn_on
+              target:
+                entity_id: scene.scene_1
+          - type: button
+            entity: scene.scene_2
+            name: Scene 2 (Divided Rooms)
+            icon: mdi:split-screen
+            tap_action:
+              action: call-service
+              service: scene.turn_on
+              target:
+                entity_id: scene.scene_2
+
+      - type: media-control
+        entity: media_player.rx_1
+
+      - type: entities
+        title: RX 1 Breakaway Routing & Display
+        entities:
+          - entity: select.rx_1_video_source
+          - entity: select.rx_1_audio_source
+          - entity: select.rx_1_usb_source
+          - entity: number.rx_1_direct_channel_number
+          - entity: button.rx_1_cec_power_on
+          - entity: button.rx_1_cec_standby
+
+      - type: picture-entity
+        entity: camera.rx_1_video_preview
+        name: RX 1 Live MJPEG Preview
+        camera_view: auto
+        show_state: false

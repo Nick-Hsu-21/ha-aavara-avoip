@@ -1,0 +1,21 @@
+{
+  "domain": "aavara_avoip",
+  "name": "Aavara PB9700 AV over IP",
+  "codeowners": [
+    "@Nick-Hsu-21"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/Nick-Hsu-21/ha-aavara-avoip",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/Nick-Hsu-21/ha-aavara-avoip/issues",
+  "requirements": [],
+  "ssdp": [
+    {
+      "manufacturer": "Aavara Innovation Corp."
+    },
+    {
+      "st": "urn:aavara-com:device:PB9700:1"
+    }
+  ],
+  "version": "1.4.0"
+}

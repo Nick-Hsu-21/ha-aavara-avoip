@@ -1,0 +1,132 @@
+# Aavara PB9700 - Follow-RX External Speaker Audio Blueprint
+#
+# 1:1 Receiver-to-Speaker binding for Sonos, Google Cast, and HomePod (AirPlay / Music Assistant).
+#
+# IMPORTANT - TV Echo & Sync Notice:
+# - AST1530 RX HDMI output latency is <16 ms, whereas Wi-Fi speakers buffer 500-2000 ms.
+# - Mute the physical TV when using Wi-Fi speakers to prevent echo; for zero-echo
+#   simultaneous TV + external speaker playback, use Dante or AES67 speakers (<5 ms).
+# - idle_auto_stop_hours defaults to 0 (unlimited). Set > 0 (e.g. 4, 8, or 12) to
+#   automatically stop forgotten speaker playback after that duration.
+blueprint:
+  name: Aavara PB9700 - Follow-RX External Speaker Audio
+  description: >-
+    Automatically route a PB9700 Receiver's Follow-RX MP3 audio stream to an
+    external LAN speaker (Sonos, Google Cast, or HomePod) and stop playback
+    when the receiver enters standby or turns off. Mute the physical TV when
+    using Wi-Fi speakers to prevent echo.
+  domain: automation
+  input:
+    aavara_rx:
+      name: Aavara PB9700 Receiver (RX)
+      selector:
+        entity:
+          domain: media_player
+          integration: aavara_avoip
+    target_speaker:
+      name: Target External LAN Speaker (Sonos / Cast / HomePod)
+      selector:
+        entity:
+          domain: media_player
+    follow_mode:
+      name: Follow Channel Mode
+      default: audio
+      selector:
+        select:
+          options:
+            - label: Audio Channel (Breakaway aware)
+              value: audio
+            - label: Video Channel
+              value: video
+    idle_auto_stop_hours:
+      name: Auto-Stop Idle Timer (hours, 0 = unlimited)
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 24
+          step: 1
+          unit_of_measurement: hours
+          mode: box
+
+mode: restart
+
+variables:
+  rx_entity: !input aavara_rx
+  speaker_entity: !input target_speaker
+  follow_sel: !input follow_mode
+  auto_stop_h: !input idle_auto_stop_hours
+
+trigger:
+  - platform: state
+    entity_id: !input aavara_rx
+  - platform: state
+    entity_id: !input aavara_rx
+    attribute: source
+  - platform: state
+    entity_id: !input aavara_rx
+    attribute: sound_mode
+  - platform: state
+    entity_id: !input aavara_rx
+    attribute: follow_audio_mp3_url
+
+action:
+  - variables:
+      rx_state: "{{ states(rx_entity) }}"
+      stream_url: >-
+        {{ state_attr(rx_entity, 'follow_audio_video_mp3_url')
+           if follow_sel == 'video'
+           else state_attr(rx_entity, 'follow_audio_mp3_url') }}
+      rx_ref: >-
+        {{ state_attr(rx_entity, 'rx_key')
+           or state_attr(rx_entity, 'ip_address')
+           or state_attr(rx_entity, 'rx_label')
+           or '' }}
+      speaker_state: "{{ states(speaker_entity) }}"
+      speaker_media_id: "{{ state_attr(speaker_entity, 'media_content_id') | default('', true) }}"
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ rx_state in ['off', 'standby', 'unavailable', 'unknown'] }}"
+        sequence:
+          - service: media_player.media_stop
+            target:
+              entity_id: !input target_speaker
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ rx_state in ['on', 'playing', 'idle']
+                 and ((stream_url | default('', true) | length > 0) or (rx_ref | length > 0)) }}
+        sequence:
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ not (speaker_state == 'playing'
+                     and (stream_url | default('', true) | length > 0)
+                     and speaker_media_id == stream_url) }}
+            then:
+              - if:
+                  - condition: template
+                    value_template: "{{ stream_url | default('', true) | length > 0 }}"
+                then:
+                  - service: media_player.play_media
+                    target:
+                      entity_id: !input target_speaker
+                    data:
+                      media_content_id: "{{ stream_url }}"
+                      media_content_type: music
+                else:
+                  - service: aavara_avoip.play_follow_audio
+                    data:
+                      rx: "{{ rx_ref }}"
+                      target_media_player: !input target_speaker
+                      follow: !input follow_mode
+          - if:
+              - condition: template
+                value_template: "{{ auto_stop_h | int(0) > 0 }}"
+            then:
+              - delay:
+                  hours: "{{ auto_stop_h | int(0) }}"
+              - service: media_player.media_stop
+                target:
+                  entity_id: !input target_speaker

@@ -1,0 +1,45 @@
+blueprint:
+  name: Aavara PB9700 - Timed On-Screen OSD Alert
+  description: Display a temporary notification banner on any PB9700 Receiver when an event triggers, then automatically clear it.
+  domain: automation
+  input:
+    source_sensor:
+      name: Trigger Binary Sensor (Doorbell, Alert, etc.)
+      selector:
+        entity:
+          domain: binary_sensor
+    rx_target:
+      name: Receiver Target (IP, RX1, or Name)
+      default: "RX1"
+      selector:
+        text: {}
+    alert_text:
+      name: OSD Message Text
+      default: "Attention: Visitor at Front Door"
+      selector:
+        text: {}
+    duration_seconds:
+      name: Display Duration (seconds)
+      default: 8
+      selector:
+        number:
+          min: 2
+          max: 60
+          unit_of_measurement: seconds
+
+mode: restart
+trigger:
+  - platform: state
+    entity_id: !input source_sensor
+    to: "on"
+action:
+  - service: aavara_avoip.send_osd
+    data:
+      target: !input rx_target
+      text: !input alert_text
+  - delay:
+      seconds: !input duration_seconds
+  - service: aavara_avoip.send_osd
+    data:
+      target: !input rx_target
+      text: "OFF"

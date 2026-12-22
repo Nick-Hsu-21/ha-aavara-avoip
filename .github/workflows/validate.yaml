@@ -1,0 +1,57 @@
+name: Validate
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hassfest:
+    name: Hassfest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Run Hassfest
+        uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    name: HACS Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Run HACS Action
+        uses: hacs/action@main
+        with:
+          category: integration
+
+  syntax-and-sync:
+    name: Syntax and Asset Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Python compilation, JSON/YAML validity, and Lovelace card parity
+        run: |
+          python -m py_compile custom_components/aavara_avoip/*.py
+          python -c "
+          import json, pathlib
+          for p in ['hacs.json', 'custom_components/aavara_avoip/manifest.json', 'custom_components/aavara_avoip/strings.json', 'custom_components/aavara_avoip/translations/en.json', 'custom_components/aavara_avoip/translations/zh-Hant.json']:
+              json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
+          c1 = pathlib.Path('custom_components/aavara_avoip/www/aavara-av-matrix-card.js').read_bytes()
+          c2 = pathlib.Path('www/aavara-av-matrix-card.js').read_bytes()
+          assert c1 == c2, 'Lovelace card copies diverged!'
+          "
