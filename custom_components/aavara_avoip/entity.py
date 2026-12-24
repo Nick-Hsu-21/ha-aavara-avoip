@@ -32,12 +32,11 @@ _SUPPORTS_VIA_DEVICE_ID: bool = (
 def _master_device_info(coordinator: AavaraDataUpdateCoordinator) -> DeviceInfo:
     master_id = _master_identifier(coordinator)
     sys_info = coordinator.data.system
-    connections = (
-        {(CONNECTION_NETWORK_MAC, sys_info.mac)} if sys_info.mac else set()
-    )
+    # Keep Master Controller as a logical hub identified ONLY by `master_<id>`.
+    # Do NOT attach physical MAC `connections` here, otherwise HA merges the
+    # Master Hub with the physical TX1 node running on the same box/MAC!
     return DeviceInfo(
         identifiers={(DOMAIN, f"master_{master_id}")},
-        connections=connections,
         name=f"Aavara PB9700 Master ({coordinator.client.host})",
         manufacturer=MANUFACTURER,
         model=DEFAULT_MODEL_MASTER,
@@ -49,18 +48,30 @@ def _master_device_info(coordinator: AavaraDataUpdateCoordinator) -> DeviceInfo:
 def async_ensure_master_device(
     hass: HomeAssistant, coordinator: AavaraDataUpdateCoordinator
 ) -> str | None:
-    """Pre-register the Master Controller device and return its registry device_id."""
+    """Pre-register Master hub device (un-merging legacy TX1 MAC collisions) and return its id."""
     try:
         reg = dr.async_get(hass)
         sys_info = coordinator.data.system
-        connections = (
-            {(CONNECTION_NETWORK_MAC, sys_info.mac)} if sys_info.mac else set()
-        )
         master_id = _master_identifier(coordinator)
+        master_ident = (DOMAIN, f"master_{master_id}")
+
+        # Auto-migrate existing HA registries where Master & TX1 were merged via shared MAC
+        if hasattr(reg, "async_get_device") and hasattr(reg, "async_update_device"):
+            existing = reg.async_get_device(identifiers={master_ident})
+            if existing is not None:
+                has_mac = bool(getattr(existing, "connections", None))
+                existing_idents = set(getattr(existing, "identifiers", None) or ())
+                has_extra_ident = existing_idents != {master_ident}
+                if has_mac or has_extra_ident:
+                    reg.async_update_device(
+                        existing.id,
+                        new_connections=set(),
+                        new_identifiers={master_ident},
+                    )
+
         device = reg.async_get_or_create(
             config_entry_id=coordinator.entry.entry_id,
-            identifiers={(DOMAIN, f"master_{master_id}")},
-            connections=connections,
+            identifiers={master_ident},
             name=f"Aavara PB9700 Master ({coordinator.client.host})",
             manufacturer=MANUFACTURER,
             model=DEFAULT_MODEL_MASTER,

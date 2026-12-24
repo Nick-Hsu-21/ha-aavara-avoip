@@ -8,7 +8,7 @@
  * - iOS MediaPlayback silent-switch unlock (audioSession + Blob WAV) & interrupted call recovery
  */
 
-const CARD_VERSION = '1.4.2';
+const CARD_VERSION = '1.4.4';
 const STORAGE_VOL_KEY = 'aavara_card_audio_vol_v1';
 const STORAGE_OFFSET_KEY = 'aavara_card_av_offset_v1';
 const STORAGE_ENGINE_KEY = 'aavara_card_audio_engine_v1';
@@ -2844,11 +2844,11 @@ class AavaraAvMatrixCard extends HTMLElement {
   }
 
   #applyCameraImage(entry, camState, label, forcePause = false, forceLive = null, customTick = null) {
-    if (!camState) {
+    if (!camState || camState.state === 'unavailable' || camState.state === 'unknown') {
       this.#detachImage(entry.img);
       entry.img.hidden = true;
       entry.placeholder.hidden = false;
-      entry.placeholder.textContent = label || 'Camera Disabled';
+      entry.placeholder.textContent = camState ? 'Offline / Reconnecting...' : (label || 'Camera Disabled');
       if (entry.zoomBtn) entry.zoomBtn.hidden = true;
       return;
     }

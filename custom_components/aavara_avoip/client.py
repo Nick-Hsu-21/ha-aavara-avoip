@@ -27,6 +27,8 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 SNAPSHOT_STALE_FALLBACK_SECONDS = 15.0
+MJPEG_AUTO_RESTART_FAILURES = 2
+MJPEG_RESTART_COOLDOWN_SECONDS = 45.0
 
 
 async def _extract_first_jpeg_frame(
@@ -87,6 +89,9 @@ class AavaraApiClient:
         self.base_url = f"{scheme}://{host}{port_suffix}"
         self._sem = asyncio.Semaphore(HTTP_CONCURRENCY_LIMIT)
         self._snapshot_cache: dict[str, tuple[float, bytes]] = {}
+        self._mjpeg_fail_counts: dict[str, int] = {}
+        self._mjpeg_last_restart: dict[str, float] = {}
+        self._mjpeg_degraded_until: dict[str, float] = {}
 
     async def _request_json(
         self,
@@ -379,8 +384,65 @@ class AavaraApiClient:
             return f"{base}&w=1280&h=720&fps=20&bw=12000&q=85"
         return f"{base}&w=640&h=360&fps=15&bw=4000&q=80"
 
+    async def async_restart_node_mjpeg(self, node_ip: str) -> bool:
+        """Restart a stuck AST1530 node's `mjpg_streamer` (direct first, Master relay fallback)."""
+        if not node_ip:
+            return False
+        now = time.monotonic()
+        last = self._mjpeg_last_restart.get(node_ip, 0.0)
+        if last > 0.0 and (now - last) < MJPEG_RESTART_COOLDOWN_SECONDS:
+            return False
+        self._mjpeg_last_restart[node_ip] = now
+
+        targets = (
+            (f"http://{quote(node_ip, safe='.')}/cgi-bin/mjpeg_restart.cgi", 8.0),
+            (f"{self.base_url}/cgi-bin/mjpeg_restart.cgi?target_ip={quote(node_ip, safe='.')}", 9.0),
+        )
+        for url, tsec in targets:
+            try:
+                async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=tsec)) as resp:
+                    if resp.status == 200:
+                        _LOGGER.info("Auto-restarted stuck mjpg_streamer on %s via %s", node_ip, url)
+                        await asyncio.sleep(1.2)
+                        return True
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+        return False
+
+    async def record_mjpeg_failure_and_maybe_heal(self, node_ip: str) -> bool:
+        """Track MJPEG failures per node and trigger auto-restart after threshold."""
+        if not node_ip:
+            return False
+        cnt = self._mjpeg_fail_counts.get(node_ip, 0) + 1
+        self._mjpeg_fail_counts[node_ip] = cnt
+        if cnt < MJPEG_AUTO_RESTART_FAILURES:
+            return False
+        restarted = await self.async_restart_node_mjpeg(node_ip)
+        if restarted:
+            self._mjpeg_fail_counts[node_ip] = 0
+        return restarted
+
+    async def _fetch_snapshot_once(self, base: str, timeout: aiohttp.ClientTimeout) -> bytes | None:
+        for url in (f"{base}/?action=snapshot&w=480&h=270&q=80", f"{base}/?action=snapshot"):
+            try:
+                async with self._session.get(url, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.read()
+                    if data and data.startswith(b"\xff\xd8"):
+                        return data
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+        return None
+
+    def is_mjpeg_degraded(self, node_ip: str) -> bool:
+        """Return True while a node's own `:8080` MJPEG endpoint is known to be failing."""
+        if not node_ip:
+            return False
+        return time.monotonic() < self._mjpeg_degraded_until.get(node_ip, 0.0)
+
     async def async_get_snapshot(self, node_ip: str) -> bytes | None:
-        """Fetch node snapshot JPEG with 3-tier self-healing fallback and stale cushion."""
+        """Fetch node snapshot JPEG with 3-tier fallback, box auto-restart, and stale cushion."""
         now = time.monotonic()
         cached = self._snapshot_cache.get(node_ip)
         if cached and (now - cached[0]) < SNAPSHOT_CACHE_SECONDS:
@@ -388,23 +450,14 @@ class AavaraApiClient:
 
         base = f"http://{quote(node_ip, safe='.')}:{self.mjpeg_port}"
         timeout = aiohttp.ClientTimeout(total=2.5)
-        snapshot_urls = (
-            f"{base}/?action=snapshot&w=480&h=270&q=80",
-            f"{base}/?action=snapshot",
-        )
 
         # Tiers 1 & 2: scaled snapshot -> bare snapshot
-        for url in snapshot_urls:
-            try:
-                async with self._session.get(url, timeout=timeout) as resp:
-                    if resp.status != 200:
-                        continue
-                    data = await resp.read()
-                    if data and data.startswith(b"\xff\xd8"):
-                        self._snapshot_cache[node_ip] = (time.monotonic(), data)
-                        return data
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                continue
+        data = await self._fetch_snapshot_once(base, timeout)
+        if data:
+            self._mjpeg_fail_counts[node_ip] = 0
+            self._mjpeg_degraded_until.pop(node_ip, None)
+            self._snapshot_cache[node_ip] = (time.monotonic(), data)
+            return data
 
         # Tier 3: grab one JPEG frame from MJPEG stream endpoint
         stream_url = f"{base}/?action=stream&w=480&h=270&fps=5&q=75"
@@ -413,12 +466,24 @@ class AavaraApiClient:
                 if resp.status == 200:
                     frame = await _extract_first_jpeg_frame(resp)
                     if frame and frame.startswith(b"\xff\xd8"):
+                        self._mjpeg_fail_counts[node_ip] = 0
+                        self._mjpeg_degraded_until.pop(node_ip, None)
                         self._snapshot_cache[node_ip] = (time.monotonic(), frame)
                         return frame
         except (aiohttp.ClientError, asyncio.TimeoutError):
             pass
 
-        # Tier 4: transient stale-frame cushion during channel switching
+        # Tier 4: auto-restart stuck AST1530 `mjpg_streamer` after consecutive failures
+        if await self.record_mjpeg_failure_and_maybe_heal(node_ip):
+            recovered = await self._fetch_snapshot_once(base, timeout)
+            if recovered:
+                self._mjpeg_degraded_until.pop(node_ip, None)
+                self._snapshot_cache[node_ip] = (time.monotonic(), recovered)
+                return recovered
+
+        self._mjpeg_degraded_until[node_ip] = time.monotonic() + 120.0
+
+        # Tier 5: transient stale-frame cushion during channel switching
         if cached and (time.monotonic() - cached[0]) <= SNAPSHOT_STALE_FALLBACK_SECONDS:
             return cached[1]
         return None

@@ -71,12 +71,9 @@ class _BaseAavaraMjpegCamera(Camera):
             return None
         return await self.coordinator.client.async_get_snapshot(ip)
 
-    async def handle_async_mjpeg_stream(
-        self, request: web.Request
+    async def _proxy_mjpeg_from_ip(
+        self, request: web.Request, ip: str, *, heal_on_error: bool = True
     ) -> web.StreamResponse | None:
-        ip = self._get_node_ip()
-        if not ip:
-            return None
         hd_param = str(request.query.get("hd", "")).lower()
         high_res = hd_param in ("1", "true", "high")
         stream_url = self.coordinator.client.get_mjpeg_stream_url(ip, high_res=high_res)
@@ -85,8 +82,20 @@ class _BaseAavaraMjpegCamera(Camera):
         stream_coro = session.get(stream_url, timeout=timeout)
         try:
             return await async_aiohttp_proxy_web(self.hass, request, stream_coro)
-        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError, web.HTTPBadGateway, web.HTTPGatewayTimeout):
+            if heal_on_error and hasattr(self.hass, "async_create_task"):
+                self.hass.async_create_task(
+                    self.coordinator.client.record_mjpeg_failure_and_maybe_heal(ip)
+                )
             return web.Response(status=502, text="Upstream MJPEG stream unavailable")
+
+    async def handle_async_mjpeg_stream(
+        self, request: web.Request
+    ) -> web.StreamResponse | None:
+        ip = self._get_node_ip()
+        if not ip:
+            return None
+        return await self._proxy_mjpeg_from_ip(request, ip, heal_on_error=True)
 
 
 class AavaraReceiverCamera(AavaraReceiverEntity, _BaseAavaraMjpegCamera):
@@ -149,6 +158,42 @@ class AavaraSenderCamera(AavaraSenderEntity, _BaseAavaraMjpegCamera):
             if d_lower in tx_names or (mac6 and mac6 in d_lower):
                 return ddev.name
         return ""
+
+    def _find_tuned_rx_ip(self) -> str | None:
+        """Return IP of an online RX currently decoding this TX (fallback for DCI 4K etc.)."""
+        tx = self.sender
+        if not tx:
+            return None
+        dante_name = self._resolve_dante_tx_name().lower()
+        for rx in self.coordinator.data.receivers.values():
+            if not rx.online or not rx.ip:
+                continue
+            if tx.channel and rx.channel_video == tx.channel:
+                return rx.ip
+            if dante_name and rx.dante_subscribed_tx and rx.dante_subscribed_tx.lower() == dante_name:
+                return rx.ip
+        return None
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        data = await super().async_camera_image(width, height)
+        if data is not None:
+            return data
+        rx_ip = self._find_tuned_rx_ip()
+        if rx_ip:
+            return await self.coordinator.client.async_get_snapshot(rx_ip)
+        return None
+
+    async def handle_async_mjpeg_stream(
+        self, request: web.Request
+    ) -> web.StreamResponse | None:
+        tx_ip = self._get_node_ip()
+        if tx_ip and self.coordinator.client.is_mjpeg_degraded(tx_ip):
+            rx_ip = self._find_tuned_rx_ip()
+            if rx_ip:
+                return await self._proxy_mjpeg_from_ip(request, rx_ip, heal_on_error=False)
+        return await super().handle_async_mjpeg_stream(request)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

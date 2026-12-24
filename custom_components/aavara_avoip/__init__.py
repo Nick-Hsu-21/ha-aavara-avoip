@@ -409,7 +409,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 
 CARD_URL_PATH = "/aavara_avoip/aavara-av-matrix-card.js"
-CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.2"
+CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.4"
 FRONTEND_REGISTERED_KEY = f"{DOMAIN}_frontend_registered"
 
 

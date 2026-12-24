@@ -143,7 +143,7 @@ def test_all_ha_python_files_compile_cleanly() -> None:
 
 def test_manifest_and_services_yaml_v140() -> None:
     manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.4.3"
+    assert manifest["version"] == "1.4.4"
     assert manifest["domain"] == "aavara_avoip"
 
     brand_dir = COMP_DIR / "brand"
@@ -160,13 +160,13 @@ def test_manifest_and_services_yaml_v140() -> None:
         assert (brand_dir / fn).is_file(), f"Missing brand asset: {fn}"
 
     init_text = (COMP_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert 'CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.2"' in init_text
+    assert 'CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.4"' in init_text
 
     card_comp = (COMP_DIR / "www" / "aavara-av-matrix-card.js").read_bytes()
     card_root = (COMP_DIR.parents[1] / "www" / "aavara-av-matrix-card.js").read_bytes()
     assert card_comp == card_root, "Lovelace card copies diverged!"
     card_text = card_comp.decode("utf-8")
-    assert "const CARD_VERSION = '1.4.2';" in card_text
+    assert "const CARD_VERSION = '1.4.4';" in card_text
     assert "auto_audio: true" in card_text
     assert "#handleImageFailure" in card_text
     assert "#startHealthSweeper" in card_text
@@ -233,6 +233,7 @@ def test_snapshot_three_tier_self_healing_fallback() -> None:
         assert got_stale == jpeg_frame
 
         # Scenario 3: cache expired beyond 15s and all tiers fail -> None
+        api._mjpeg_fail_counts.clear()
         api._snapshot_cache["192.168.0.11"] = (client_mod.time.monotonic() - 20.0, jpeg_frame)
         responses[:] = [_FakeResp(503), _FakeResp(503), _FakeResp(503)]
         got_none = await api.async_get_snapshot("192.168.0.11")
@@ -278,6 +279,207 @@ def test_via_device_id_no_deprecation() -> None:
         assert "via_device_id" not in rx_legacy._attr_device_info
     finally:
         entity_mod._SUPPORTS_VIA_DEVICE_ID = orig_flag
+
+
+def test_master_tx1_unmerge_migration() -> None:
+    entity_mod = _load_pkg_module("entity")
+    models = _load_pkg_module("models")
+
+    class _FakeEntry:
+        entry_id = "entry_mig"
+        unique_id = "02074d698aaa"
+
+    class _FakeClient:
+        host = "192.168.0.11"
+        base_url = "http://192.168.0.11"
+
+    class _FakeCoord:
+        entry = _FakeEntry()
+        client = _FakeClient()
+        data = models.CoordinatorData(
+            system=models.SystemInfo(mac="02074d698aaa", version="Web 3.4.248")
+        )
+
+    master_info = entity_mod._master_device_info(_FakeCoord())
+    assert "connections" not in master_info
+    assert master_info["identifiers"] == {("aavara_avoip", "master_02074d698aaa")}
+
+    class _FakeDev:
+        id = "dev_master_existing"
+        connections = {("mac", "02074d698aaa")}
+        identifiers = {("aavara_avoip", "master_02074d698aaa"), ("aavara_avoip", "tx_02074d698aaa_02074d698aaa")}
+
+    update_calls: list[dict] = []
+    create_calls: list[dict] = []
+
+    class _FakeReg:
+        def async_get_device(self, identifiers=None):
+            _ = identifiers
+            return _FakeDev()
+
+        def async_update_device(self, device_id, **kwargs):
+            update_calls.append({"device_id": device_id, **kwargs})
+
+        def async_get_or_create(self, **kwargs):
+            create_calls.append(kwargs)
+            return _FakeDev()
+
+    orig_dr_get = getattr(entity_mod.dr, "async_get", None)
+    entity_mod.dr.async_get = lambda hass: _FakeReg()
+    try:
+        dev_id = entity_mod.async_ensure_master_device(object(), _FakeCoord())
+        assert dev_id == "dev_master_existing"
+        assert len(update_calls) == 1
+        assert update_calls[0]["new_connections"] == set()
+        assert update_calls[0]["new_identifiers"] == {("aavara_avoip", "master_02074d698aaa")}
+        assert "connections" not in create_calls[0]
+    finally:
+        if orig_dr_get is None:
+            delattr(entity_mod.dr, "async_get")
+        else:
+            entity_mod.dr.async_get = orig_dr_get
+
+
+def test_snapshot_triggers_mjpeg_restart_with_cooldown() -> None:
+    client_mod = _load_pkg_module("client")
+    jpeg_ok = b"\xff\xd8\xff\xe0RECOVERED\xff\xd9"
+    requested_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes = b"") -> None:
+            self.status = status
+            self._body = body
+            self.content = self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self) -> bytes:
+            return self._body
+
+        async def iter_chunked(self, size: int):
+            _ = size
+            if self._body:
+                yield self._body
+
+    queue: list[_FakeResp] = []
+
+    class _FakeSession:
+        def get(self, url: str, timeout=None):
+            _ = timeout
+            requested_urls.append(url)
+            return queue.pop(0)
+
+    async def _run() -> None:
+        api = client_mod.AavaraApiClient(session=_FakeSession(), host="192.168.0.11")
+        orig_sleep = client_mod.asyncio.sleep
+
+        async def _no_sleep(_sec):
+            return None
+
+        client_mod.asyncio.sleep = _no_sleep
+        try:
+            # First failure cycle (3 empty responses) -> count=1, no restart yet
+            queue[:] = [_FakeResp(200, b""), _FakeResp(200, b""), _FakeResp(200, b"")]
+            assert await api.async_get_snapshot("192.168.0.221") is None
+            assert not any("mjpeg_restart.cgi" in u for u in requested_urls)
+
+            # Second failure cycle -> count=2 -> auto-restart called -> retry recovers valid JPEG!
+            queue[:] = [
+                _FakeResp(200, b""),
+                _FakeResp(200, b""),
+                _FakeResp(200, b""),
+                _FakeResp(200, b'{"status":"ok"}'),  # direct mjpeg_restart.cgi
+                _FakeResp(200, jpeg_ok),            # recovered snapshot
+            ]
+            got = await api.async_get_snapshot("192.168.0.221")
+            assert got == jpeg_ok
+            assert sum(1 for u in requested_urls if "mjpeg_restart.cgi" in u) == 1
+
+            # Verify cooldown blocks immediate second restart
+            api._snapshot_cache.clear()
+            queue[:] = [_FakeResp(200, b"")] * 6
+            assert await api.async_get_snapshot("192.168.0.221") is None
+            assert await api.async_get_snapshot("192.168.0.221") is None
+            assert sum(1 for u in requested_urls if "mjpeg_restart.cgi" in u) == 1
+            assert api.is_mjpeg_degraded("192.168.0.221") is True
+        finally:
+            client_mod.asyncio.sleep = orig_sleep
+
+    asyncio.run(_run())
+
+
+def test_sender_camera_falls_back_to_tuned_rx() -> None:
+    _install_ha_stubs()
+    # Provide minimal camera stub for loading camera.py cleanly
+    if "homeassistant.components.camera" not in sys.modules:
+        cam_stub = types.ModuleType("homeassistant.components.camera")
+
+        class _Camera:
+            pass
+
+        cam_stub.Camera = _Camera
+        sys.modules["homeassistant.components.camera"] = cam_stub
+    if "aiohttp.web" not in sys.modules:
+        web_stub = types.ModuleType("aiohttp.web")
+        web_stub.Request = object
+        web_stub.StreamResponse = object
+        web_stub.Response = lambda **kw: kw
+        web_stub.HTTPBadGateway = type("HTTPBadGateway", (Exception,), {})
+        web_stub.HTTPGatewayTimeout = type("HTTPGatewayTimeout", (Exception,), {})
+        sys.modules["aiohttp"].web = web_stub
+        sys.modules["aiohttp.web"] = web_stub
+    ha_aio = sys.modules["homeassistant.helpers.aiohttp_client"]
+    if not hasattr(ha_aio, "async_aiohttp_proxy_web"):
+        ha_aio.async_aiohttp_proxy_web = lambda *a, **k: None
+    if not hasattr(ha_aio, "async_get_clientsession"):
+        ha_aio.async_get_clientsession = lambda *a, **k: None
+
+    cam_mod = _load_pkg_module("camera")
+    models = _load_pkg_module("models")
+    rx_jpeg = b"\xff\xd8\xff\xe0RX2_FALLBACK\xff\xd9"
+    queried: list[str] = []
+
+    class _FakeEntry:
+        entry_id = "entry_cam"
+        unique_id = "uid_cam"
+
+    class _FakeClient:
+        host = "192.168.0.11"
+        base_url = "http://192.168.0.11"
+
+        async def async_get_snapshot(self, ip: str):
+            queried.append(ip)
+            return rx_jpeg if ip == "192.168.0.228" else None
+
+    class _FakeCoord:
+        entry = _FakeEntry()
+        client = _FakeClient()
+        master_device_id = "dev_master"
+        data = models.CoordinatorData(
+            senders={
+                "tx_2": models.SenderNode(key="tx_2", channel="0002", name="PC", ip="192.168.0.221", online=True)
+            },
+            receivers={
+                "rx_2": models.ReceiverNode(
+                    key="rx_2",
+                    rx_id="2",
+                    rx_label="RX2",
+                    name="Bedroom TV",
+                    ip="192.168.0.228",
+                    online=True,
+                    channel_video="0002",
+                )
+            },
+        )
+
+    cam = cam_mod.AavaraSenderCamera(_FakeCoord(), "tx_2")
+    got = asyncio.run(cam.async_camera_image())
+    assert got == rx_jpeg
+    assert queried == ["192.168.0.221", "192.168.0.228"]
 
 
 def test_signage_models_client_and_sensor() -> None:
