@@ -88,6 +88,7 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
     ) -> None:
         self.entry = entry
         self.client = client
+        self.master_device_id: str | None = None
         poll_sec = int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
 
         super().__init__(

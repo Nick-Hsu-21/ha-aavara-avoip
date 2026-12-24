@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from typing import Any
 
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -18,6 +21,73 @@ from .const import (
 )
 from .coordinator import AavaraDataUpdateCoordinator
 from .models import ReceiverNode, SenderNode
+
+_SUPPORTS_VIA_DEVICE_ID: bool = (
+    "via_device_id" in getattr(DeviceInfo, "__dataclass_fields__", {})
+    or "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
+    or hasattr(dr, "async_get_device_id_by_identifier")
+)
+
+
+def _master_device_info(coordinator: AavaraDataUpdateCoordinator) -> DeviceInfo:
+    master_id = _master_identifier(coordinator)
+    sys_info = coordinator.data.system
+    connections = (
+        {(CONNECTION_NETWORK_MAC, sys_info.mac)} if sys_info.mac else set()
+    )
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"master_{master_id}")},
+        connections=connections,
+        name=f"Aavara PB9700 Master ({coordinator.client.host})",
+        manufacturer=MANUFACTURER,
+        model=DEFAULT_MODEL_MASTER,
+        sw_version=sys_info.version or None,
+        configuration_url=coordinator.client.base_url,
+    )
+
+
+def async_ensure_master_device(
+    hass: HomeAssistant, coordinator: AavaraDataUpdateCoordinator
+) -> str | None:
+    """Pre-register the Master Controller device and return its registry device_id."""
+    try:
+        reg = dr.async_get(hass)
+        sys_info = coordinator.data.system
+        connections = (
+            {(CONNECTION_NETWORK_MAC, sys_info.mac)} if sys_info.mac else set()
+        )
+        master_id = _master_identifier(coordinator)
+        device = reg.async_get_or_create(
+            config_entry_id=coordinator.entry.entry_id,
+            identifiers={(DOMAIN, f"master_{master_id}")},
+            connections=connections,
+            name=f"Aavara PB9700 Master ({coordinator.client.host})",
+            manufacturer=MANUFACTURER,
+            model=DEFAULT_MODEL_MASTER,
+            sw_version=sys_info.version or None,
+            configuration_url=coordinator.client.base_url,
+        )
+        return getattr(device, "id", None)
+    except (RuntimeError, ValueError, AttributeError):
+        return None
+
+
+def _via_master_kwargs(coordinator: AavaraDataUpdateCoordinator) -> dict[str, Any]:
+    """Return `via_device_id` on HA 2026.8+ or legacy `via_device` on older HA."""
+    master_id = _master_identifier(coordinator)
+    if _SUPPORTS_VIA_DEVICE_ID:
+        device_id: str | None = getattr(coordinator, "master_device_id", None)
+        if not device_id and getattr(coordinator, "hass", None) is not None:
+            try:
+                device_id = dr.async_get_device_id_by_identifier(
+                    coordinator.hass,
+                    (DOMAIN, f"master_{master_id}"),
+                    config_entry_id=coordinator.entry.entry_id,
+                )
+            except (ValueError, RuntimeError, AttributeError):
+                device_id = None
+        return {"via_device_id": device_id} if device_id else {}
+    return {"via_device": (DOMAIN, f"master_{master_id}")}
 
 
 def bind_dynamic_entity_discovery(
@@ -53,20 +123,7 @@ class AavaraMasterEntity(CoordinatorEntity[AavaraDataUpdateCoordinator]):
 
     def __init__(self, coordinator: AavaraDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        master_id = _master_identifier(coordinator)
-        sys_info = coordinator.data.system
-        connections = (
-            {(CONNECTION_NETWORK_MAC, sys_info.mac)} if sys_info.mac else set()
-        )
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"master_{master_id}")},
-            connections=connections,
-            name=f"Aavara PB9700 Master ({coordinator.client.host})",
-            manufacturer=MANUFACTURER,
-            model=DEFAULT_MODEL_MASTER,
-            sw_version=sys_info.version or None,
-            configuration_url=coordinator.client.base_url,
-        )
+        self._attr_device_info = _master_device_info(coordinator)
 
 
 class AavaraReceiverEntity(CoordinatorEntity[AavaraDataUpdateCoordinator]):
@@ -89,12 +146,12 @@ class AavaraReceiverEntity(CoordinatorEntity[AavaraDataUpdateCoordinator]):
         )
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"rx_{master_id}_{rx_key}")},
-            via_device=(DOMAIN, f"master_{master_id}"),
             connections=connections,
             name=f"{rx_name} ({rx.rx_label})" if rx else f"RX {rx_key}",
             manufacturer=MANUFACTURER,
             model=DEFAULT_MODEL_RX,
             configuration_url=f"http://{rx.ip}" if rx and rx.ip else None,
+            **_via_master_kwargs(coordinator),
         )
 
     @property
@@ -124,12 +181,12 @@ class AavaraSenderEntity(CoordinatorEntity[AavaraDataUpdateCoordinator]):
         tx_name = tx.name if tx and tx.name else f"TX {tx_key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"tx_{master_id}_{tx_key}")},
-            via_device=(DOMAIN, f"master_{master_id}"),
             connections=connections,
             name=f"{tx_name} (CH {tx.channel})" if tx else f"TX {tx_key}",
             manufacturer=MANUFACTURER,
             model=DEFAULT_MODEL_TX,
             configuration_url=f"http://{tx.ip}" if tx and tx.ip else None,
+            **_via_master_kwargs(coordinator),
         )
 
     @property

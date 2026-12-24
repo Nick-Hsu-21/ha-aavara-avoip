@@ -143,7 +143,7 @@ def test_all_ha_python_files_compile_cleanly() -> None:
 
 def test_manifest_and_services_yaml_v140() -> None:
     manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.4.2"
+    assert manifest["version"] == "1.4.3"
     assert manifest["domain"] == "aavara_avoip"
 
     brand_dir = COMP_DIR / "brand"
@@ -239,6 +239,45 @@ def test_snapshot_three_tier_self_healing_fallback() -> None:
         assert got_none is None
 
     asyncio.run(_run())
+
+
+def test_via_device_id_no_deprecation() -> None:
+    entity_mod = _load_pkg_module("entity")
+    models = _load_pkg_module("models")
+
+    class _FakeEntry:
+        entry_id = "entry_via"
+        unique_id = "master_uid"
+
+    class _FakeClient:
+        host = "192.168.0.11"
+        base_url = "http://192.168.0.11"
+
+    class _FakeCoord:
+        entry = _FakeEntry()
+        client = _FakeClient()
+        master_device_id = "dev_master_123"
+        data = models.CoordinatorData(
+            receivers={"rx_1": models.ReceiverNode(key="rx_1", rx_id="1", rx_label="RX1", name="Lobby", ip="192.168.0.229")},
+            senders={"tx_1": models.SenderNode(key="tx_1", channel="0001", name="Cam1", ip="192.168.0.11")},
+        )
+
+    orig_flag = entity_mod._SUPPORTS_VIA_DEVICE_ID
+    try:
+        entity_mod._SUPPORTS_VIA_DEVICE_ID = True
+        rx_ent = entity_mod.AavaraReceiverEntity(_FakeCoord(), "rx_1")
+        tx_ent = entity_mod.AavaraSenderEntity(_FakeCoord(), "tx_1")
+        assert rx_ent._attr_device_info.get("via_device_id") == "dev_master_123"
+        assert "via_device" not in rx_ent._attr_device_info
+        assert tx_ent._attr_device_info.get("via_device_id") == "dev_master_123"
+        assert "via_device" not in tx_ent._attr_device_info
+
+        entity_mod._SUPPORTS_VIA_DEVICE_ID = False
+        rx_legacy = entity_mod.AavaraReceiverEntity(_FakeCoord(), "rx_1")
+        assert "via_device" in rx_legacy._attr_device_info
+        assert "via_device_id" not in rx_legacy._attr_device_info
+    finally:
+        entity_mod._SUPPORTS_VIA_DEVICE_ID = orig_flag
 
 
 def test_signage_models_client_and_sensor() -> None:

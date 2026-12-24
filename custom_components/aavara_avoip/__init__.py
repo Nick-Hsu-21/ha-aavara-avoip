@@ -63,6 +63,7 @@ from .const import (
     format_channel_id,
 )
 from .coordinator import AavaraDataUpdateCoordinator
+from .entity import async_ensure_master_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -494,6 +495,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = AavaraDataUpdateCoordinator(hass, entry, client, tcp_port)
     await coordinator.async_config_entry_first_refresh()
+    coordinator.master_device_id = async_ensure_master_device(hass, coordinator)
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
     audio_mgr.register_coordinator(entry.entry_id, coordinator)
