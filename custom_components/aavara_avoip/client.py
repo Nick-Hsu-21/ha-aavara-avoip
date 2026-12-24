@@ -26,6 +26,32 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+SNAPSHOT_STALE_FALLBACK_SECONDS = 15.0
+
+
+async def _extract_first_jpeg_frame(
+    resp: aiohttp.ClientResponse,
+    max_bytes: int = 524288,
+) -> bytes | None:
+    """Read chunks from an MJPEG stream response until the first complete JPEG frame."""
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(16384):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        start = buf.find(b"\xff\xd8")
+        if start != -1:
+            end = buf.find(b"\xff\xd9", start + 2)
+            if end != -1:
+                return bytes(buf[start : end + 2])
+            if start > 0:
+                del buf[:start]
+        elif len(buf) > 16384:
+            del buf[:-2]
+        if len(buf) >= max_bytes:
+            break
+    return None
+
 
 class AavaraClientError(Exception):
     """Base exception for Aavara API failures."""
@@ -350,28 +376,51 @@ class AavaraApiClient:
         """Build the MJPEG live stream URL for a TX or RX node."""
         base = f"http://{quote(node_ip, safe='.')}:{self.mjpeg_port}/?action=stream"
         if high_res:
-            return f"{base}&w=1920&h=1080&fps=30&bw=24000&q=95"
-        return f"{base}&w=640&h=360&fps=15&bw=4000&q=85"
+            return f"{base}&w=1280&h=720&fps=20&bw=12000&q=85"
+        return f"{base}&w=640&h=360&fps=15&bw=4000&q=80"
 
     async def async_get_snapshot(self, node_ip: str) -> bytes | None:
-        """Fetch node snapshot JPEG with 1s TTL cache to protect AST1530 CPU/network."""
+        """Fetch node snapshot JPEG with 3-tier self-healing fallback and stale cushion."""
         now = time.monotonic()
         cached = self._snapshot_cache.get(node_ip)
         if cached and (now - cached[0]) < SNAPSHOT_CACHE_SECONDS:
             return cached[1]
 
-        url = f"http://{quote(node_ip, safe='.')}:{self.mjpeg_port}/?action=snapshot"
-        timeout = aiohttp.ClientTimeout(total=3)
+        base = f"http://{quote(node_ip, safe='.')}:{self.mjpeg_port}"
+        timeout = aiohttp.ClientTimeout(total=2.5)
+        snapshot_urls = (
+            f"{base}/?action=snapshot&w=480&h=270&q=80",
+            f"{base}/?action=snapshot",
+        )
+
+        # Tiers 1 & 2: scaled snapshot -> bare snapshot
+        for url in snapshot_urls:
+            try:
+                async with self._session.get(url, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.read()
+                    if data and data.startswith(b"\xff\xd8"):
+                        self._snapshot_cache[node_ip] = (time.monotonic(), data)
+                        return data
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+
+        # Tier 3: grab one JPEG frame from MJPEG stream endpoint
+        stream_url = f"{base}/?action=stream&w=480&h=270&fps=5&q=75"
         try:
-            async with self._session.get(url, timeout=timeout) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.read()
-                if data:
-                    self._snapshot_cache[node_ip] = (time.monotonic(), data)
-                    return data
+            async with self._session.get(stream_url, timeout=timeout) as resp:
+                if resp.status == 200:
+                    frame = await _extract_first_jpeg_frame(resp)
+                    if frame and frame.startswith(b"\xff\xd8"):
+                        self._snapshot_cache[node_ip] = (time.monotonic(), frame)
+                        return frame
         except (aiohttp.ClientError, asyncio.TimeoutError):
-            return None
+            pass
+
+        # Tier 4: transient stale-frame cushion during channel switching
+        if cached and (time.monotonic() - cached[0]) <= SNAPSHOT_STALE_FALLBACK_SECONDS:
+            return cached[1]
         return None
 
 

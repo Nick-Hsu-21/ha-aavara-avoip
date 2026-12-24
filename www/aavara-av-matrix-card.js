@@ -8,10 +8,18 @@
  * - iOS MediaPlayback silent-switch unlock (audioSession + Blob WAV) & interrupted call recovery
  */
 
-const CARD_VERSION = '1.3.0';
+const CARD_VERSION = '1.4.2';
 const STORAGE_VOL_KEY = 'aavara_card_audio_vol_v1';
 const STORAGE_OFFSET_KEY = 'aavara_card_av_offset_v1';
 const STORAGE_ENGINE_KEY = 'aavara_card_audio_engine_v1';
+const IMG_RETRY_BACKOFF_MS = [1200, 2500, 5000, 8000];
+const IMG_LIVE_STALL_MS = 10000;
+const IMG_SNAP_STALL_MS = 8000;
+const IMG_LIVE_FALLBACK_AFTER = 2;
+const IMG_LIVE_REPROBE_MS = 15000;
+const IMG_SWEEP_INTERVAL_MS = 10000;
+const MODAL_SNAP_REFRESH_MS = 4000;
+const PCM_FALLBACK_ERROR_LIMIT = 2;
 const LAYER_OPTIONS = [
   { id: 'all', label: 'All (AV+USB)' },
   { id: 'video', label: 'Video' },
@@ -858,7 +866,7 @@ function getFriendlyName(stateObj) {
   return String(stateObj.attributes?.friendly_name || stateObj.entity_id || '');
 }
 
-function buildCameraUrl(stateObj, live, tick, highRes = false) {
+function buildCameraUrl(stateObj, live, tick, highRes = false, retryNonce = 0) {
   if (!stateObj) return '';
   const entityId = stateObj.entity_id;
   const attrs = stateObj.attributes || {};
@@ -868,18 +876,21 @@ function buildCameraUrl(stateObj, live, tick, highRes = false) {
     const params = [];
     if (token) params.push(`token=${encodeURIComponent(token)}`);
     if (highRes) params.push('hd=1');
+    if (retryNonce > 0) params.push(`_r=${retryNonce}`);
     const qs = params.length ? `?${params.join('&')}` : '';
     return `/api/camera_proxy_stream/${encodeURIComponent(entityId)}${qs}`;
   }
 
   const basePic = attrs.entity_picture;
   if (typeof basePic === 'string' && basePic.length > 0) {
-    const stripped = basePic.replace(/([?&])t=\d+/g, '$1').replace(/[?&]$/, '');
+    const stripped = basePic.replace(/([?&])t=\d+/g, '$1').replace(/([?&])_r=\d+/g, '$1').replace(/[?&]+$/, '');
     const sep = stripped.includes('?') ? '&' : '?';
-    return `${stripped}${sep}t=${tick}`;
+    const r = retryNonce > 0 ? `&_r=${retryNonce}` : '';
+    return `${stripped}${sep}t=${tick}${r}`;
   }
   const q = token ? `token=${encodeURIComponent(token)}&` : '';
-  return `/api/camera_proxy/${encodeURIComponent(entityId)}?${q}t=${tick}`;
+  const r = retryNonce > 0 ? `&_r=${retryNonce}` : '';
+  return `/api/camera_proxy/${encodeURIComponent(entityId)}?${q}t=${tick}${r}`;
 }
 
 function extractChannelToken(text) {
@@ -1035,6 +1046,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     refresh_interval: 5,
     show_scenes: true,
     show_breakaway: true,
+    auto_audio: true,
     rx_entities: null,
     tx_cameras: null,
   };
@@ -1043,7 +1055,12 @@ class AavaraAvMatrixCard extends HTMLElement {
   #allRxSelected = false;
   #activeLayer = 'all';
   #snapshotTick = Date.now();
+  #modalSnapTick = Date.now();
+  #retryEpoch = 0;
   #timerId = null;
+  #healthTimerId = null;
+  #modalSnapTimerId = null;
+  #imgHealth = new WeakMap();
   #observer = null;
   #inViewport = true;
   #tabVisible = true;
@@ -1064,6 +1081,7 @@ class AavaraAvMatrixCard extends HTMLElement {
 
   // Audio monitor state (Web Audio PCM + HTML5 MP3 dual engines)
   #audioWanted = false;
+  #userMutedAudio = false;
   #audioPlaying = false;
   #audioConnecting = false;
   #followMode = 'audio';
@@ -1073,6 +1091,8 @@ class AavaraAvMatrixCard extends HTMLElement {
   #audioAbortCtrl = null;
   #audioCtx = null;
   #audioGain = null;
+  #audioUnlockCleanup = null;
+  #pcmConsecutiveErrors = 0;
   #nextPlayTime = 0;
   #pcmDecoder = new PcmChunkDecoder();
   #mp3Audio = null;
@@ -1093,6 +1113,14 @@ class AavaraAvMatrixCard extends HTMLElement {
     this.#tabVisible = document.visibilityState !== 'hidden';
     this.#syncStreamActivity();
   };
+  #boundOnline = () => {
+    this.#retryEpoch += 1;
+    this.#snapshotTick = Date.now();
+    this.#modalSnapTick = Date.now();
+    this.#resetAllImageHealth();
+    this.#setStatus('Network restored — refreshing previews');
+    this.#render();
+  };
   #boundOrientationChange = () => {
     this.#render();
   };
@@ -1111,6 +1139,7 @@ class AavaraAvMatrixCard extends HTMLElement {
       refresh_interval: 5,
       show_scenes: true,
       show_breakaway: true,
+      auto_audio: true,
     };
   }
 
@@ -1124,6 +1153,7 @@ class AavaraAvMatrixCard extends HTMLElement {
       refresh_interval: interval,
       show_scenes: cfg.show_scenes !== false,
       show_breakaway: cfg.show_breakaway !== false,
+      auto_audio: cfg.auto_audio !== false,
       rx_entities: Array.isArray(cfg.rx_entities) ? cfg.rx_entities : null,
       tx_cameras: Array.isArray(cfg.tx_cameras) ? cfg.tx_cameras : null,
     };
@@ -1148,6 +1178,7 @@ class AavaraAvMatrixCard extends HTMLElement {
 
   connectedCallback() {
     document.addEventListener('visibilitychange', this.#boundVisChange);
+    window.addEventListener('online', this.#boundOnline);
     window.addEventListener('orientationchange', this.#boundOrientationChange);
     window.addEventListener('resize', this.#boundOrientationChange, { passive: true });
     if (window.matchMedia && !this.#landscapeMedia) {
@@ -1168,12 +1199,14 @@ class AavaraAvMatrixCard extends HTMLElement {
       this.#observer.observe(this);
     }
     this.#tabVisible = document.visibilityState !== 'hidden';
+    this.#startHealthSweeper();
     this.#restartPolling();
     this.#render();
   }
 
   disconnectedCallback() {
     document.removeEventListener('visibilitychange', this.#boundVisChange);
+    window.removeEventListener('online', this.#boundOnline);
     window.removeEventListener('orientationchange', this.#boundOrientationChange);
     window.removeEventListener('resize', this.#boundOrientationChange);
     if (this.#landscapeMedia && typeof this.#landscapeMedia.removeEventListener === 'function') {
@@ -1183,6 +1216,9 @@ class AavaraAvMatrixCard extends HTMLElement {
       this.#observer.disconnect();
       this.#observer = null;
     }
+    this.#stopHealthSweeper();
+    this.#stopModalSnapTimer();
+    this.#clearAudioUnlockListener();
     this.#stopPolling();
     this.#stopAudio();
     this.#pauseAllMainGridStreams();
@@ -1247,7 +1283,25 @@ class AavaraAvMatrixCard extends HTMLElement {
       this.#render();
     });
 
-    actions.append(allRxBtn, streamBtn);
+    const headerAudioBtn = document.createElement('button');
+    headerAudioBtn.type = 'button';
+    headerAudioBtn.className = 'pill-btn';
+    headerAudioBtn.setAttribute('aria-pressed', 'false');
+    headerAudioBtn.setAttribute('aria-label', 'Toggle selected RX audio monitor');
+    headerAudioBtn.textContent = '🔇 Audio';
+    headerAudioBtn.addEventListener('click', () => {
+      if (this.#audioWanted) {
+        this.#userMutedAudio = true;
+        this.#stopAudio();
+        this.#setStatus('Audio muted');
+      } else {
+        this.#userMutedAudio = false;
+        this.#startAudio();
+      }
+      this.#render();
+    });
+
+    actions.append(headerAudioBtn, allRxBtn, streamBtn);
     header.append(titleWrap, actions);
 
     // Scenes strip
@@ -1365,8 +1419,10 @@ class AavaraAvMatrixCard extends HTMLElement {
     focusAudioBtn.addEventListener('click', () => {
       if (focusAudioBtn.getAttribute('aria-disabled') === 'true') return;
       if (this.#audioWanted) {
+        this.#userMutedAudio = true;
         this.#stopAudio();
       } else {
+        this.#userMutedAudio = false;
         this.#startAudio();
       }
       this.#render();
@@ -1556,8 +1612,14 @@ class AavaraAvMatrixCard extends HTMLElement {
     focusVideoWrap.className = 'focus-video-wrap';
     const focusImg = document.createElement('img');
     focusImg.className = 'focus-video';
+    focusImg.loading = 'eager';
     focusImg.alt = 'Focused Live MJPEG Stream';
-    focusVideoWrap.appendChild(focusImg);
+    const focusPlaceholder = document.createElement('div');
+    focusPlaceholder.className = 'preview-placeholder';
+    focusPlaceholder.hidden = true;
+    focusPlaceholder.textContent = 'Connecting...';
+    focusVideoWrap.append(focusImg, focusPlaceholder);
+    this.#bindImageWatchdog(focusImg, focusPlaceholder);
     focusVideoWrap.addEventListener('click', () => {
       if (this.#isLandscapeFullscreen()) {
         this.#hudHidden = !this.#hudHidden;
@@ -1625,6 +1687,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     this.#dom = {
       title,
       modeBadge,
+      headerAudioBtn,
       allRxBtn,
       streamBtn,
       scenesBar,
@@ -1657,6 +1720,7 @@ class AavaraAvMatrixCard extends HTMLElement {
       mp3EngineBtn,
       underrunBanner,
       focusImg,
+      focusPlaceholder,
       focusTxPane,
       focusTxLayerBadge,
       focusLayerBar,
@@ -1692,35 +1756,229 @@ class AavaraAvMatrixCard extends HTMLElement {
     }, this.#config.refresh_interval * 1000);
   }
 
+  #getImageHealth(img) {
+    let st = this.#imgHealth.get(img);
+    if (!st) {
+      st = {
+        failures: 0,
+        retryNonce: 0,
+        retryTimer: null,
+        stallTimer: null,
+        reprobeAt: 0,
+        lastLoadAt: 0,
+        camId: '',
+        wantLive: false,
+        highRes: false,
+        label: '',
+        placeholder: null,
+        usingFallbackSnap: false,
+      };
+      this.#imgHealth.set(img, st);
+    }
+    return st;
+  }
+
+  #clearImageTimers(st) {
+    if (st.retryTimer !== null) {
+      clearTimeout(st.retryTimer);
+      st.retryTimer = null;
+    }
+    if (st.stallTimer !== null) {
+      clearTimeout(st.stallTimer);
+      st.stallTimer = null;
+    }
+  }
+
+  #resetAllImageHealth() {
+    const imgs = [];
+    for (const e of this.#rxEls.values()) if (e.img) imgs.push(e.img);
+    for (const e of this.#txEls.values()) if (e.img) imgs.push(e.img);
+    for (const e of this.#modalTxEls.values()) if (e.img) imgs.push(e.img);
+    if (this.#dom.focusImg) imgs.push(this.#dom.focusImg);
+    for (const img of imgs) {
+      const st = this.#imgHealth.get(img);
+      if (st) {
+        this.#clearImageTimers(st);
+        st.failures = 0;
+        st.reprobeAt = 0;
+        st.usingFallbackSnap = false;
+      }
+    }
+  }
+
+  #bindImageWatchdog(img, placeholder) {
+    const st = this.#getImageHealth(img);
+    st.placeholder = placeholder || null;
+
+    img.addEventListener('load', () => {
+      this.#clearImageTimers(st);
+      st.failures = 0;
+      st.lastLoadAt = Date.now();
+      img.hidden = false;
+      if (st.placeholder) st.placeholder.hidden = true;
+    });
+
+    img.addEventListener('error', () => {
+      if (!img.getAttribute('src')) return;
+      this.#handleImageFailure(img);
+    });
+  }
+
+  #handleImageFailure(img) {
+    const st = this.#getImageHealth(img);
+    this.#clearImageTimers(st);
+    if (!this.isConnected || !this.#tabVisible || !st.camId) return;
+    if (img !== this.#dom.focusImg && !this.#inViewport && this.#dialogMode === null) return;
+
+    st.failures += 1;
+    if (st.wantLive && st.failures >= IMG_LIVE_FALLBACK_AFTER) {
+      st.usingFallbackSnap = true;
+      st.reprobeAt = Date.now() + IMG_LIVE_REPROBE_MS;
+    }
+
+    img.hidden = true;
+    if (st.placeholder) {
+      st.placeholder.hidden = false;
+      st.placeholder.textContent = st.usingFallbackSnap ? 'Restoring preview...' : 'Reconnecting...';
+    }
+
+    const delay = IMG_RETRY_BACKOFF_MS[Math.min(st.failures - 1, IMG_RETRY_BACKOFF_MS.length - 1)];
+    st.retryTimer = setTimeout(() => {
+      st.retryTimer = null;
+      this.#retryImageNow(img);
+    }, delay);
+  }
+
+  #retryImageNow(img) {
+    const st = this.#getImageHealth(img);
+    if (!this.isConnected || !this.#tabVisible || !st.camId) return;
+    if (img !== this.#dom.focusImg && !this.#inViewport && this.#dialogMode === null) return;
+
+    const latestCam = this.#hass?.states?.[st.camId] || null;
+    if (!latestCam) return;
+
+    if (st.usingFallbackSnap && st.wantLive && Date.now() >= st.reprobeAt) {
+      st.usingFallbackSnap = false;
+      st.reprobeAt = 0;
+    }
+
+    st.retryNonce += 1;
+    const useLiveNow = st.wantLive && !st.usingFallbackSnap;
+    const tick = useLiveNow ? this.#snapshotTick : Date.now();
+    const url = buildCameraUrl(latestCam, useLiveNow, tick, st.highRes, st.retryNonce);
+    this.#assignImageUrl(img, url, useLiveNow, st.camId, st.wantLive, st.highRes, st.label);
+  }
+
+  #assignImageUrl(img, url, useLiveNow, camId, wantLive, highRes, label) {
+    const st = this.#getImageHealth(img);
+    this.#clearImageTimers(st);
+    st.camId = camId;
+    st.wantLive = wantLive;
+    st.highRes = highRes;
+    st.label = label;
+    img.dataset.streamUrl = useLiveNow ? url : '';
+    img.dataset.activeUrl = url;
+    img.dataset.camId = camId;
+    img.src = url;
+
+    const stallMs = useLiveNow ? IMG_LIVE_STALL_MS : IMG_SNAP_STALL_MS;
+    st.stallTimer = setTimeout(() => {
+      st.stallTimer = null;
+      if (img.getAttribute('src') === url && img.naturalWidth === 0) {
+        img.removeAttribute('src');
+        delete img.dataset.streamUrl;
+        delete img.dataset.activeUrl;
+        this.#handleImageFailure(img);
+      }
+    }, stallMs);
+  }
+
+  #startHealthSweeper() {
+    this.#stopHealthSweeper();
+    this.#healthTimerId = setInterval(() => {
+      if (!this.isConnected || !this.#tabVisible) return;
+      const checkImg = (img) => {
+        if (!img || !img.getAttribute('src')) return;
+        const st = this.#imgHealth.get(img);
+        if (!st || st.retryTimer !== null || st.stallTimer !== null) return;
+        if (img.complete && img.naturalWidth === 0) {
+          this.#handleImageFailure(img);
+        } else if (st.usingFallbackSnap && st.wantLive && Date.now() >= st.reprobeAt) {
+          this.#retryImageNow(img);
+        }
+      };
+      if (this.#dialogMode !== null) {
+        checkImg(this.#dom.focusImg);
+        for (const e of this.#modalTxEls.values()) checkImg(e.img);
+      } else if (this.#inViewport) {
+        for (const e of this.#rxEls.values()) checkImg(e.img);
+        for (const e of this.#txEls.values()) checkImg(e.img);
+      }
+    }, IMG_SWEEP_INTERVAL_MS);
+  }
+
+  #stopHealthSweeper() {
+    if (this.#healthTimerId !== null) {
+      clearInterval(this.#healthTimerId);
+      this.#healthTimerId = null;
+    }
+  }
+
+  #shouldUseModalTxSnapshot(sourceCount) {
+    const isHttp = typeof window !== 'undefined' && window.location?.protocol === 'http:';
+    return isHttp && sourceCount > 3;
+  }
+
+  #syncModalSnapTimer(needed) {
+    if (!needed) {
+      this.#stopModalSnapTimer();
+      return;
+    }
+    if (this.#modalSnapTimerId !== null) return;
+    this.#modalSnapTimerId = setInterval(() => {
+      if (!this.isConnected || !this.#tabVisible || this.#dialogMode !== 'rx') {
+        this.#stopModalSnapTimer();
+        return;
+      }
+      this.#modalSnapTick = Date.now();
+      this.#render();
+    }, MODAL_SNAP_REFRESH_MS);
+  }
+
+  #stopModalSnapTimer() {
+    if (this.#modalSnapTimerId !== null) {
+      clearInterval(this.#modalSnapTimerId);
+      this.#modalSnapTimerId = null;
+    }
+  }
+
+  #detachImage(img) {
+    if (!img) return;
+    const st = this.#imgHealth.get(img);
+    if (st) {
+      this.#clearImageTimers(st);
+      st.camId = '';
+    }
+    delete img.dataset.streamUrl;
+    delete img.dataset.activeUrl;
+    delete img.dataset.snapTick;
+    img.removeAttribute('src');
+  }
+
   #pauseAllMainGridStreams() {
-    for (const entry of this.#rxEls.values()) {
-      if (entry.img) {
-        delete entry.img.dataset.streamUrl;
-        entry.img.removeAttribute('src');
-      }
-    }
-    for (const entry of this.#txEls.values()) {
-      if (entry.img) {
-        delete entry.img.dataset.streamUrl;
-        entry.img.removeAttribute('src');
-      }
-    }
+    for (const entry of this.#rxEls.values()) this.#detachImage(entry.img);
+    for (const entry of this.#txEls.values()) this.#detachImage(entry.img);
   }
 
   #clearModalTxStreams() {
-    for (const entry of this.#modalTxEls.values()) {
-      if (entry.img) {
-        delete entry.img.dataset.streamUrl;
-        entry.img.removeAttribute('src');
-      }
-    }
+    for (const entry of this.#modalTxEls.values()) this.#detachImage(entry.img);
   }
 
   #clearModalStreams() {
-    if (this.#dom.focusImg) {
-      delete this.#dom.focusImg.dataset.streamUrl;
-      this.#dom.focusImg.removeAttribute('src');
-    }
+    this.#stopModalSnapTimer();
+    this.#detachImage(this.#dom.focusImg);
+    if (this.#dom.focusImg) this.#dom.focusImg.hidden = false;
+    if (this.#dom.focusPlaceholder) this.#dom.focusPlaceholder.hidden = true;
     this.#clearModalTxStreams();
   }
 
@@ -1728,12 +1986,16 @@ class AavaraAvMatrixCard extends HTMLElement {
     const active = this.#inViewport && this.#tabVisible && this.isConnected;
     if (!active) {
       this.#stopPolling();
+      this.#stopModalSnapTimer();
       this.#stopAudio();
       if (this.#liveMode) this.#pauseAllMainGridStreams();
       if (this.#dialogMode !== null) this.#clearModalStreams();
       return;
     }
+    this.#retryEpoch += 1;
     this.#snapshotTick = Date.now();
+    this.#modalSnapTick = Date.now();
+    this.#resetAllImageHealth();
     this.#restartPolling();
     this.#render();
   }
@@ -1841,7 +2103,47 @@ class AavaraAvMatrixCard extends HTMLElement {
         txStatus: null,
       };
     }
-    return null;
+    // Main dashboard header audio monitor targets currently selected RX
+    const rx = this.#getSelectedReceiver(model.receivers);
+    if (!rx) return null;
+    return {
+      kind: 'rx',
+      key: rx.rxKey,
+      follow: this.#followMode,
+      followStatus: rx.followAudioStatus || 'ok',
+      txStatus: rx.txAudioStatus || null,
+    };
+  }
+
+  #clearAudioUnlockListener() {
+    if (this.#audioUnlockCleanup) {
+      this.#audioUnlockCleanup();
+      this.#audioUnlockCleanup = null;
+    }
+  }
+
+  #armAudioUnlockListener() {
+    this.#clearAudioUnlockListener();
+    const unlock = () => {
+      this.#clearAudioUnlockListener();
+      if (this.#audioCtx && this.#audioCtx.state === 'suspended' && typeof this.#audioCtx.resume === 'function') {
+        Promise.resolve(this.#audioCtx.resume())
+          .then(() => {
+            if (this.#audioCtx?.state === 'running' && this.#audioWanted) {
+              this.#audioRuntimeNote = '';
+              this.#render();
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    const opts = { capture: true, once: true };
+    document.addEventListener('pointerdown', unlock, opts);
+    document.addEventListener('keydown', unlock, opts);
+    this.#audioUnlockCleanup = () => {
+      document.removeEventListener('pointerdown', unlock, opts);
+      document.removeEventListener('keydown', unlock, opts);
+    };
   }
 
   #recordUnderrunAndCheckFallback() {
@@ -1924,21 +2226,23 @@ class AavaraAvMatrixCard extends HTMLElement {
   }
 
   #stopAudio(runtimeNote = '') {
+    this.#clearAudioUnlockListener();
     this.#audioWanted = false;
     this.#audioPlaying = false;
     this.#audioConnecting = false;
     this.#audioRuntimeNote = runtimeNote;
+    this.#pcmConsecutiveErrors = 0;
     this.#underrunTimestamps = [];
     if (this.#dom.underrunBanner) this.#dom.underrunBanner.hidden = true;
     this.#teardownAudioTransportOnly();
   }
 
   #scheduleReconnect(delayMs = 800) {
-    if (!this.#audioWanted || this.#dialogMode === null || !this.#tabVisible || !this.isConnected) return;
+    if (!this.#audioWanted || !this.#tabVisible || !this.isConnected) return;
     if (this.#reconnectTimer !== null) clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
-      if (this.#audioWanted && this.#dialogMode !== null && this.#tabVisible) {
+      if (this.#audioWanted && this.#tabVisible && this.isConnected) {
         this.#startAudio();
       }
     }, delayMs);
@@ -2008,6 +2312,11 @@ class AavaraAvMatrixCard extends HTMLElement {
     if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
       await ctx.resume().catch(() => {});
     }
+    if (ctx.state === 'suspended' && this.#audioWanted) {
+      this.#audioRuntimeNote = '點擊啟用聲音';
+      this.#armAudioUnlockListener();
+      this.#render();
+    }
 
     const gain = ctx.createGain();
     gain.gain.value = this.#audioVolume / 100;
@@ -2028,6 +2337,7 @@ class AavaraAvMatrixCard extends HTMLElement {
       }
       this.#audioConnecting = false;
       this.#audioPlaying = true;
+      this.#pcmConsecutiveErrors = 0;
       this.#render();
 
       const reader = res.body.getReader();
@@ -2048,6 +2358,14 @@ class AavaraAvMatrixCard extends HTMLElement {
       if (!ctrl.signal.aborted && this.#audioAbortCtrl === ctrl && this.#audioWanted) {
         this.#audioPlaying = false;
         this.#audioConnecting = false;
+        this.#pcmConsecutiveErrors += 1;
+        if (this.#pcmConsecutiveErrors >= PCM_FALLBACK_ERROR_LIMIT && this.#audioEngine === 'pcm') {
+          this.#pcmConsecutiveErrors = 0;
+          this.#audioRuntimeNote = 'PCM 異常，自動切換 MP3';
+          this.#setStatus('PCM failed — auto-switching to MP3');
+          void this.#runMp3Engine(target);
+          return;
+        }
         this.#audioRuntimeNote = err?.message || 'Reconnecting...';
         this.#scheduleReconnect(1500);
       }
@@ -2148,6 +2466,9 @@ class AavaraAvMatrixCard extends HTMLElement {
       this.#dom.dialog.setAttribute('open', '');
     }
     this.#setStatus(`Viewing ${rx.name} — tap any TX below to switch`);
+    if (this.#config.auto_audio && !this.#userMutedAudio) {
+      this.#startAudio();
+    }
     this.#render();
   }
 
@@ -2168,6 +2489,9 @@ class AavaraAvMatrixCard extends HTMLElement {
       if (!this.#dom.dialog.open) this.#dom.dialog.showModal();
     } else {
       this.#dom.dialog.setAttribute('open', '');
+    }
+    if (this.#config.auto_audio && !this.#userMutedAudio) {
+      this.#startAudio();
     }
     this.#render();
   }
@@ -2447,6 +2771,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     placeholder.textContent = 'No Preview';
 
     previewBtn.append(img, placeholder);
+    this.#bindImageWatchdog(img, placeholder);
 
     const topTag = document.createElement('span');
     topTag.className = 'top-tag';
@@ -2518,43 +2843,52 @@ class AavaraAvMatrixCard extends HTMLElement {
     };
   }
 
-  #applyCameraImage(entry, camState, label, forcePause = false, forceLive = false) {
+  #applyCameraImage(entry, camState, label, forcePause = false, forceLive = null, customTick = null) {
     if (!camState) {
+      this.#detachImage(entry.img);
       entry.img.hidden = true;
-      entry.img.removeAttribute('src');
-      delete entry.img.dataset.streamUrl;
       entry.placeholder.hidden = false;
       entry.placeholder.textContent = label || 'Camera Disabled';
       if (entry.zoomBtn) entry.zoomBtn.hidden = true;
       return;
     }
 
-    entry.placeholder.hidden = true;
-    entry.img.hidden = false;
+    const st = this.#getImageHealth(entry.img);
+    if (st.retryTimer === null) {
+      entry.placeholder.hidden = true;
+      entry.img.hidden = false;
+    }
     entry.img.alt = label;
     if (entry.zoomBtn) entry.zoomBtn.hidden = false;
 
-    const useLive = forceLive || this.#liveMode;
+    const wantLive = forceLive === null ? this.#liveMode : Boolean(forceLive);
     if (forcePause || !this.#inViewport || !this.#tabVisible) {
-      if (useLive) {
-        delete entry.img.dataset.streamUrl;
-        entry.img.removeAttribute('src');
+      if (wantLive || forcePause) {
+        this.#detachImage(entry.img);
       }
       return;
     }
 
-    const url = buildCameraUrl(camState, useLive, this.#snapshotTick, false);
-    if (useLive) {
+    // If waiting for self-healing retry backoff, let timer fire cleanly
+    if (st.retryTimer !== null) return;
+
+    if (st.usingFallbackSnap && wantLive && Date.now() >= st.reprobeAt) {
+      st.usingFallbackSnap = false;
+      st.reprobeAt = 0;
+    }
+
+    const useLiveNow = wantLive && !st.usingFallbackSnap;
+    const tick = customTick !== null ? customTick : this.#snapshotTick;
+    const url = buildCameraUrl(camState, useLiveNow, tick, false, st.retryNonce + this.#retryEpoch);
+    if (useLiveNow) {
       if (entry.img.dataset.streamUrl !== url) {
-        entry.img.dataset.streamUrl = url;
-        entry.img.src = url;
+        this.#assignImageUrl(entry.img, url, true, camState.entity_id, wantLive, false, label);
       }
     } else {
-      delete entry.img.dataset.streamUrl;
-      if (entry.img.dataset.snapTick !== String(this.#snapshotTick) || entry.img.dataset.camId !== camState.entity_id) {
-        entry.img.dataset.snapTick = String(this.#snapshotTick);
-        entry.img.dataset.camId = camState.entity_id;
-        entry.img.src = url;
+      const snapKey = `${tick}_${this.#retryEpoch}`;
+      if (entry.img.dataset.snapTick !== snapKey || entry.img.dataset.camId !== camState.entity_id) {
+        entry.img.dataset.snapTick = snapKey;
+        this.#assignImageUrl(entry.img, url, false, camState.entity_id, wantLive, false, label);
       }
     }
   }
@@ -2606,9 +2940,13 @@ class AavaraAvMatrixCard extends HTMLElement {
           if (ui.dataRef) this.#openRxFocusModal(ui.dataRef);
         });
         ui.selectBtn.addEventListener('click', () => {
+          const prevRx = this.#selectedRxId;
           this.#allRxSelected = false;
           this.#selectedRxId = rx.entityId;
           this.#setStatus(`Target display: ${rx.name}`);
+          if (this.#audioWanted && this.#dialogMode === null && prevRx !== rx.entityId) {
+            this.#startAudio();
+          }
           this.#render();
         });
         ui.zoomBtn?.addEventListener('click', (ev) => {
@@ -2767,10 +3105,17 @@ class AavaraAvMatrixCard extends HTMLElement {
       this.#clearModalTxStreams();
 
       if (camState && this.#tabVisible) {
-        const hdUrl = buildCameraUrl(camState, true, this.#snapshotTick, true);
-        if (this.#dom.focusImg.dataset.streamUrl !== hdUrl) {
-          this.#dom.focusImg.dataset.streamUrl = hdUrl;
-          this.#dom.focusImg.src = hdUrl;
+        const fst = this.#getImageHealth(this.#dom.focusImg);
+        if (fst.retryTimer === null) {
+          if (fst.usingFallbackSnap && Date.now() >= fst.reprobeAt) {
+            fst.usingFallbackSnap = false;
+            fst.reprobeAt = 0;
+          }
+          const useLiveNow = !fst.usingFallbackSnap;
+          const hdUrl = buildCameraUrl(camState, useLiveNow, this.#snapshotTick, true, fst.retryNonce + this.#retryEpoch);
+          if (this.#dom.focusImg.dataset.activeUrl !== hdUrl) {
+            this.#assignImageUrl(this.#dom.focusImg, hdUrl, useLiveNow, camState.entity_id, true, true, this.#focusTxLabel || 'TX Live');
+          }
         }
       }
       return;
@@ -2792,24 +3137,35 @@ class AavaraAvMatrixCard extends HTMLElement {
     // Top RX live stream: normal 640x360 in Portrait, upgraded HD 1280x720 (&hd=1) in Landscape!
     const rxCam = focusedRx.camera ? states[focusedRx.camera.entity_id] : null;
     if (rxCam && this.#tabVisible) {
-      const rxUrl = buildCameraUrl(rxCam, true, this.#snapshotTick, landscapeHd);
-      if (this.#dom.focusImg.dataset.streamUrl !== rxUrl) {
-        this.#dom.focusImg.dataset.streamUrl = rxUrl;
-        this.#dom.focusImg.src = rxUrl;
+      const fst = this.#getImageHealth(this.#dom.focusImg);
+      if (fst.retryTimer === null) {
+        if (fst.usingFallbackSnap && Date.now() >= fst.reprobeAt) {
+          fst.usingFallbackSnap = false;
+          fst.reprobeAt = 0;
+        }
+        const useLiveNow = !fst.usingFallbackSnap;
+        const rxUrl = buildCameraUrl(rxCam, useLiveNow, this.#snapshotTick, landscapeHd, fst.retryNonce + this.#retryEpoch);
+        if (this.#dom.focusImg.dataset.activeUrl !== rxUrl) {
+          this.#assignImageUrl(this.#dom.focusImg, rxUrl, useLiveNow, rxCam.entity_id, true, landscapeHd, focusedRx.name);
+        }
       }
     } else if (!rxCam) {
-      delete this.#dom.focusImg.dataset.streamUrl;
-      this.#dom.focusImg.removeAttribute('src');
+      this.#detachImage(this.#dom.focusImg);
     }
 
     // In Landscape HD mode, hide TX pane & pause all modal TX streams immediately
     this.#dom.focusTxPane.hidden = landscapeHd;
     if (landscapeHd) {
+      this.#stopModalSnapTimer();
       this.#clearModalTxStreams();
       return;
     }
 
-    // Portrait split view: sync breakaway layer pills and update bottom live TX streams
+    // Portrait split view: sync breakaway layer pills and update bottom TX thumbnails
+    // HTTP/1.1 6-connection guard: >3 TXs on HTTP use Snapshot mode so top RX Live + Audio stay smooth
+    const useModalSnap = this.#shouldUseModalTxSnapshot(model.sources.length);
+    this.#syncModalSnapTimer(useModalSnap);
+
     const hasBreakaway = Boolean(focusedRx.selectVideo || focusedRx.selectAudio || focusedRx.selectUsb);
     this.#dom.focusLayerBar.hidden = !this.#config.show_breakaway || !hasBreakaway;
     for (const [id, btn] of this.#dom.focusLayerBtns.entries()) {
@@ -2831,7 +3187,7 @@ class AavaraAvMatrixCard extends HTMLElement {
       ui.subMeta.textContent = isRouted ? `目前正在播放 (${this.#activeLayer})` : '點擊切換至此來源';
       ui.previewBtn.setAttribute('aria-label', `Switch ${focusedRx.name} to ${tx.nodeName}`);
       ui.selectBtn.setAttribute('aria-label', `Switch ${focusedRx.name} to ${tx.nodeName}`);
-      this.#applyCameraImage(ui, tx.camera, tx.nodeName, false, true);
+      this.#applyCameraImage(ui, tx.camera, tx.nodeName, false, !useModalSnap, useModalSnap ? this.#modalSnapTick : null);
     }
   }
 
@@ -2839,6 +3195,9 @@ class AavaraAvMatrixCard extends HTMLElement {
     if (!this.#dom.title) return;
     this.#dom.title.textContent = this.#config.title;
 
+    this.#dom.headerAudioBtn.setAttribute('aria-pressed', String(this.#audioWanted));
+    this.#dom.headerAudioBtn.textContent = this.#audioWanted ? '🔊 Audio' : '🔇 Audio';
+    this.#dom.headerAudioBtn.className = this.#audioWanted ? 'pill-btn live' : 'pill-btn';
     this.#dom.allRxBtn.setAttribute('aria-pressed', String(this.#allRxSelected));
     this.#dom.streamBtn.setAttribute('aria-pressed', String(this.#liveMode));
     this.#dom.streamBtn.textContent = this.#liveMode ? 'Live MJPEG' : 'Snapshot';

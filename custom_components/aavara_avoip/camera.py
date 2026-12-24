@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 
 from homeassistant.components.camera import Camera
@@ -79,8 +81,12 @@ class _BaseAavaraMjpegCamera(Camera):
         high_res = hd_param in ("1", "true", "high")
         stream_url = self.coordinator.client.get_mjpeg_stream_url(ip, high_res=high_res)
         session = async_get_clientsession(self.hass)
-        stream_coro = session.get(stream_url)
-        return await async_aiohttp_proxy_web(self.hass, request, stream_coro)
+        timeout = aiohttp.ClientTimeout(total=None, connect=4.0, sock_connect=4.0, sock_read=10.0)
+        stream_coro = session.get(stream_url, timeout=timeout)
+        try:
+            return await async_aiohttp_proxy_web(self.hass, request, stream_coro)
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError):
+            return web.Response(status=502, text="Upstream MJPEG stream unavailable")
 
 
 class AavaraReceiverCamera(AavaraReceiverEntity, _BaseAavaraMjpegCamera):

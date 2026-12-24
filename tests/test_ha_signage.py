@@ -143,7 +143,7 @@ def test_all_ha_python_files_compile_cleanly() -> None:
 
 def test_manifest_and_services_yaml_v140() -> None:
     manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.4.1"
+    assert manifest["version"] == "1.4.2"
     assert manifest["domain"] == "aavara_avoip"
 
     brand_dir = COMP_DIR / "brand"
@@ -159,9 +159,86 @@ def test_manifest_and_services_yaml_v140() -> None:
     ):
         assert (brand_dir / fn).is_file(), f"Missing brand asset: {fn}"
 
+    init_text = (COMP_DIR / "__init__.py").read_text(encoding="utf-8")
+    assert 'CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.2"' in init_text
+
+    card_comp = (COMP_DIR / "www" / "aavara-av-matrix-card.js").read_bytes()
+    card_root = (COMP_DIR.parents[1] / "www" / "aavara-av-matrix-card.js").read_bytes()
+    assert card_comp == card_root, "Lovelace card copies diverged!"
+    card_text = card_comp.decode("utf-8")
+    assert "const CARD_VERSION = '1.4.2';" in card_text
+    assert "auto_audio: true" in card_text
+    assert "#handleImageFailure" in card_text
+    assert "#startHealthSweeper" in card_text
+    assert "#armAudioUnlockListener" in card_text
+
     services_text = (COMP_DIR / "services.yaml").read_text(encoding="utf-8")
     for svc in ("signage_alert:", "signage_clear:", "signage_alpha:"):
         assert svc in services_text
+
+
+def test_snapshot_three_tier_self_healing_fallback() -> None:
+    client_mod = _load_pkg_module("client")
+    calls: list[str] = []
+
+    class _FakeContent:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def iter_chunked(self, size: int):
+            _ = size
+            for c in self._chunks:
+                yield c
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes = b"", chunks: list[bytes] | None = None) -> None:
+            self.status = status
+            self._body = body
+            self.content = _FakeContent(chunks or [])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self) -> bytes:
+            return self._body
+
+    jpeg_frame = b"\xff\xd8\xff\xe0TEST_JPEG_DATA\xff\xd9"
+    responses: list[_FakeResp] = []
+
+    class _FakeSession:
+        def get(self, url: str, timeout=None):
+            _ = timeout
+            calls.append(url)
+            return responses.pop(0)
+
+    async def _run() -> None:
+        api = client_mod.AavaraApiClient(session=_FakeSession(), host="192.168.0.11")
+        # Scenario 1: scaled snapshot returns corrupt bytes, bare fails, stream yields valid JPEG frame
+        responses[:] = [
+            _FakeResp(200, b"not-a-jpeg"),
+            _FakeResp(500, b""),
+            _FakeResp(200, chunks=[b"--boundary\r\nContent-Type: image/jpeg\r\n\r\n", jpeg_frame, b"\r\n--boundary"]),
+        ]
+        got = await api.async_get_snapshot("192.168.0.11")
+        assert got == jpeg_frame
+        assert len(calls) == 3
+
+        # Scenario 2: all 3 tiers fail transiently -> return cached stale frame within 15s
+        api._snapshot_cache["192.168.0.11"] = (client_mod.time.monotonic() - 5.0, jpeg_frame)
+        responses[:] = [_FakeResp(503), _FakeResp(503), _FakeResp(503)]
+        got_stale = await api.async_get_snapshot("192.168.0.11")
+        assert got_stale == jpeg_frame
+
+        # Scenario 3: cache expired beyond 15s and all tiers fail -> None
+        api._snapshot_cache["192.168.0.11"] = (client_mod.time.monotonic() - 20.0, jpeg_frame)
+        responses[:] = [_FakeResp(503), _FakeResp(503), _FakeResp(503)]
+        got_none = await api.async_get_snapshot("192.168.0.11")
+        assert got_none is None
+
+    asyncio.run(_run())
 
 
 def test_signage_models_client_and_sensor() -> None:
