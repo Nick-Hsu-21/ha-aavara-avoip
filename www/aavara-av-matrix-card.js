@@ -8,7 +8,7 @@
  * - iOS MediaPlayback silent-switch unlock (audioSession + Blob WAV) & interrupted call recovery
  */
 
-const CARD_VERSION = '1.4.4';
+const CARD_VERSION = '1.4.5';
 const STORAGE_VOL_KEY = 'aavara_card_audio_vol_v1';
 const STORAGE_OFFSET_KEY = 'aavara_card_av_offset_v1';
 const STORAGE_ENGINE_KEY = 'aavara_card_audio_engine_v1';
@@ -216,6 +216,10 @@ const CARD_STYLES = `
     display: none;
   }
 
+  [hidden] {
+    display: none !important;
+  }
+
   .section-head {
     display: flex;
     align-items: center;
@@ -323,6 +327,12 @@ const CARD_STYLES = `
     color: #94a3b8;
     padding: 8px;
     text-align: center;
+  }
+
+  .focus-video-wrap .preview-placeholder {
+    position: absolute;
+    inset: 0;
+    background: #000000;
   }
 
   .top-tag {
