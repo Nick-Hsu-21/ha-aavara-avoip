@@ -141,10 +141,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
         layer = str(call.data.get("layer", "all")).lower()
         svc = SERVICE_LAYER_MAP.get(layer, "z")
         rx_node = coord.data.resolve_receiver_by_any(rx_ref)
-        target = rx_node.ip if (rx_node and rx_node.ip) else rx_ref
-        if rx_node:
-            coord._set_optimistic(rx_node.key, "video" if layer == "all" else layer, ch)
-        await coord.client.async_switch_channel(target, ch, svc)
+        if rx_node is not None:
+            if layer == "all":
+                await coord.async_select_source(rx_node.key, ch)
+            else:
+                await coord.async_select_layer(rx_node.key, layer, ch)
+            return
+        await coord.client.async_switch_channel(rx_ref, ch, svc)
         coord._schedule_reconcile(delay=1.0, fresh=True)
 
     async def _handle_set_matrix_source(call: ServiceCall) -> None:
@@ -409,7 +412,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 
 CARD_URL_PATH = "/aavara_avoip/aavara-av-matrix-card.js"
-CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.5"
+CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.6"
 FRONTEND_REGISTERED_KEY = f"{DOMAIN}_frontend_registered"
 
 

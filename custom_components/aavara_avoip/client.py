@@ -91,7 +91,6 @@ class AavaraApiClient:
         self._snapshot_cache: dict[str, tuple[float, bytes]] = {}
         self._mjpeg_fail_counts: dict[str, int] = {}
         self._mjpeg_last_restart: dict[str, float] = {}
-        self._mjpeg_degraded_until: dict[str, float] = {}
 
     async def _request_json(
         self,
@@ -435,12 +434,6 @@ class AavaraApiClient:
                 continue
         return None
 
-    def is_mjpeg_degraded(self, node_ip: str) -> bool:
-        """Return True while a node's own `:8080` MJPEG endpoint is known to be failing."""
-        if not node_ip:
-            return False
-        return time.monotonic() < self._mjpeg_degraded_until.get(node_ip, 0.0)
-
     async def async_get_snapshot(self, node_ip: str) -> bytes | None:
         """Fetch node snapshot JPEG with 3-tier fallback, box auto-restart, and stale cushion."""
         now = time.monotonic()
@@ -455,7 +448,6 @@ class AavaraApiClient:
         data = await self._fetch_snapshot_once(base, timeout)
         if data:
             self._mjpeg_fail_counts[node_ip] = 0
-            self._mjpeg_degraded_until.pop(node_ip, None)
             self._snapshot_cache[node_ip] = (time.monotonic(), data)
             return data
 
@@ -467,7 +459,6 @@ class AavaraApiClient:
                     frame = await _extract_first_jpeg_frame(resp)
                     if frame and frame.startswith(b"\xff\xd8"):
                         self._mjpeg_fail_counts[node_ip] = 0
-                        self._mjpeg_degraded_until.pop(node_ip, None)
                         self._snapshot_cache[node_ip] = (time.monotonic(), frame)
                         return frame
         except (aiohttp.ClientError, asyncio.TimeoutError):
@@ -477,11 +468,8 @@ class AavaraApiClient:
         if await self.record_mjpeg_failure_and_maybe_heal(node_ip):
             recovered = await self._fetch_snapshot_once(base, timeout)
             if recovered:
-                self._mjpeg_degraded_until.pop(node_ip, None)
                 self._snapshot_cache[node_ip] = (time.monotonic(), recovered)
                 return recovered
-
-        self._mjpeg_degraded_until[node_ip] = time.monotonic() + 120.0
 
         # Tier 5: transient stale-frame cushion during channel switching
         if cached and (time.monotonic() - cached[0]) <= SNAPSHOT_STALE_FALLBACK_SECONDS:

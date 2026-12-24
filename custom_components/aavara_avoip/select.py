@@ -144,5 +144,15 @@ class AavaraReceiverLayerSelect(AavaraReceiverEntity, SelectEntity):
             return None
         return self.coordinator.get_receiver_layer_option(rx, self.entity_description.layer)
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        rx = self.receiver
+        return {
+            "aavara_role": "rx",
+            "rx_key": self.rx_key,
+            "aavara_layer": self.entity_description.layer,
+            "ip_address": rx.ip if rx else "",
+        }
+
     async def async_select_option(self, option: str) -> None:
         await self.coordinator.async_select_layer(self.rx_key, self.entity_description.layer, option)

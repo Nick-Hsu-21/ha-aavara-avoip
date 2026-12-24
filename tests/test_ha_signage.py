@@ -143,7 +143,7 @@ def test_all_ha_python_files_compile_cleanly() -> None:
 
 def test_manifest_and_services_yaml_v140() -> None:
     manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.4.5"
+    assert manifest["version"] == "1.4.6"
     assert manifest["domain"] == "aavara_avoip"
 
     brand_dir = COMP_DIR / "brand"
@@ -160,13 +160,13 @@ def test_manifest_and_services_yaml_v140() -> None:
         assert (brand_dir / fn).is_file(), f"Missing brand asset: {fn}"
 
     init_text = (COMP_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert 'CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.5"' in init_text
+    assert 'CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.6"' in init_text
 
     card_comp = (COMP_DIR / "www" / "aavara-av-matrix-card.js").read_bytes()
     card_root = (COMP_DIR.parents[1] / "www" / "aavara-av-matrix-card.js").read_bytes()
     assert card_comp == card_root, "Lovelace card copies diverged!"
     card_text = card_comp.decode("utf-8")
-    assert "const CARD_VERSION = '1.4.5';" in card_text
+    assert "const CARD_VERSION = '1.4.6';" in card_text
     assert "[hidden] {\n    display: none !important;\n  }" in card_text
     assert "auto_audio: true" in card_text
     assert "#handleImageFailure" in card_text
@@ -406,7 +406,6 @@ def test_snapshot_triggers_mjpeg_restart_with_cooldown() -> None:
             assert await api.async_get_snapshot("192.168.0.221") is None
             assert await api.async_get_snapshot("192.168.0.221") is None
             assert sum(1 for u in requested_urls if "mjpeg_restart.cgi" in u) == 1
-            assert api.is_mjpeg_degraded("192.168.0.221") is True
         finally:
             client_mod.asyncio.sleep = orig_sleep
 
@@ -479,8 +478,8 @@ def test_sender_camera_falls_back_to_tuned_rx() -> None:
 
     cam = cam_mod.AavaraSenderCamera(_FakeCoord(), "tx_2")
     got = asyncio.run(cam.async_camera_image())
-    assert got == rx_jpeg
-    assert queried == ["192.168.0.221", "192.168.0.228"]
+    assert got is None
+    assert queried == ["192.168.0.221"]
 
 
 def test_signage_models_client_and_sensor() -> None:

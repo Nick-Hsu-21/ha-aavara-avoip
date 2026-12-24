@@ -8,7 +8,7 @@
  * - iOS MediaPlayback silent-switch unlock (audioSession + Blob WAV) & interrupted call recovery
  */
 
-const CARD_VERSION = '1.4.5';
+const CARD_VERSION = '1.4.6';
 const STORAGE_VOL_KEY = 'aavara_card_audio_vol_v1';
 const STORAGE_OFFSET_KEY = 'aavara_card_av_offset_v1';
 const STORAGE_ENGINE_KEY = 'aavara_card_audio_engine_v1';
@@ -2554,12 +2554,18 @@ class AavaraAvMatrixCard extends HTMLElement {
       });
       if (cam) usedCameraIds.add(cam.entity_id);
 
-      const findSelect = (suffix) =>
-        allSelects.find((s) => s.entity_id === `select.${slug}_${suffix}`) || null;
+      const findSelect = (layer, suffixes) =>
+        allSelects.find((s) => {
+          const sa = s.attributes || {};
+          if (attrs.rx_key && sa.rx_key === attrs.rx_key && sa.aavara_layer === layer) return true;
+          if (attrs.ip_address && sa.ip_address === attrs.ip_address && sa.aavara_layer === layer) return true;
+          return suffixes.some((sfx) => s.entity_id === `select.${slug}_${sfx}`);
+        }) || null;
 
       return {
         entityId: mp.entity_id,
         rxKey: attrs.rx_key || attrs.rx_label || slug,
+        ip: attrs.ip_address || '',
         stateObj: mp,
         name: getFriendlyName(mp),
         rxLabel: attrs.rx_label || '',
@@ -2567,9 +2573,9 @@ class AavaraAvMatrixCard extends HTMLElement {
         txAudioStatus: attrs.tx_audio_status || null,
         online: mp.state !== 'off' && mp.state !== 'unavailable',
         camera: cam || null,
-        selectVideo: findSelect('video_source'),
-        selectAudio: findSelect('audio_source'),
-        selectUsb: findSelect('usb_source'),
+        selectVideo: findSelect('video', ['video_source']),
+        selectAudio: findSelect('audio', ['audio_source']),
+        selectUsb: findSelect('usb', ['usb_kvm_source', 'usb_source']),
       };
     });
 
@@ -2658,18 +2664,22 @@ class AavaraAvMatrixCard extends HTMLElement {
   #getReceiverActiveSource(rx) {
     if (!rx) return '';
     const attrs = rx.stateObj?.attributes || {};
-    if (this.#activeLayer === 'video' && rx.selectVideo) return rx.selectVideo.state || '';
-    if (this.#activeLayer === 'audio') {
-      return rx.selectAudio?.state || attrs.sound_mode || attrs.dante_subscribed_tx_audio || '';
+    if (this.#activeLayer === 'video') {
+      return rx.selectVideo?.state || attrs.channel_video || '';
     }
-    if (this.#activeLayer === 'usb' && rx.selectUsb) return rx.selectUsb.state || '';
-    return attrs.source || '';
+    if (this.#activeLayer === 'audio') {
+      return rx.selectAudio?.state || attrs.sound_mode || attrs.dante_subscribed_tx_audio || attrs.channel_audio || '';
+    }
+    if (this.#activeLayer === 'usb') {
+      return rx.selectUsb?.state || attrs.channel_usb || '';
+    }
+    return attrs.source || attrs.channel_video || '';
   }
 
   #isTxActiveOnRx(tx, activeValue) {
     if (!activeValue) return false;
     const act = String(activeValue).trim();
-    const candidates = [tx.sourceOption, tx.sourceLabel, tx.danteTxName, tx.nodeName].filter(Boolean);
+    const candidates = [tx.sourceOption, tx.sourceLabel, tx.danteTxName, tx.nodeName, tx.channel, tx.ip].filter(Boolean);
     if (candidates.some((c) => c === act)) return true;
     const actCh = extractChannelToken(act);
     if (actCh && tx.channel && actCh === tx.channel) return true;
@@ -2690,11 +2700,21 @@ class AavaraAvMatrixCard extends HTMLElement {
 
     const calls = targets.map((rx) => {
       const attrs = rx.stateObj?.attributes || {};
-      if (this.#activeLayer === 'video' && rx.selectVideo) {
-        const opt = matchSourceOption(tx, rx.selectVideo.attributes?.options);
-        return this.#hass.callService('select', 'select_option', {
-          entity_id: rx.selectVideo.entity_id,
-          option: opt,
+      const rxTarget = rx.ip || rx.rxKey;
+      const discreteCh = tx.channel || tx.sourceOption;
+
+      if (this.#activeLayer === 'video') {
+        if (rx.selectVideo) {
+          const opt = matchSourceOption(tx, rx.selectVideo.attributes?.options);
+          return this.#hass.callService('select', 'select_option', {
+            entity_id: rx.selectVideo.entity_id,
+            option: opt,
+          });
+        }
+        return this.#hass.callService('aavara_avoip', 'switch_discrete', {
+          rx: rxTarget,
+          channel: discreteCh,
+          layer: 'video',
         });
       }
       if (this.#activeLayer === 'audio') {
@@ -2705,17 +2725,31 @@ class AavaraAvMatrixCard extends HTMLElement {
             option: opt,
           });
         }
-        const opt = matchSourceOption(tx, attrs.sound_mode_list);
-        return this.#hass.callService('media_player', 'select_sound_mode', {
-          entity_id: rx.entityId,
-          sound_mode: opt,
+        if (Array.isArray(attrs.sound_mode_list) && attrs.sound_mode_list.length > 0) {
+          const opt = matchSourceOption(tx, attrs.sound_mode_list);
+          return this.#hass.callService('media_player', 'select_sound_mode', {
+            entity_id: rx.entityId,
+            sound_mode: opt,
+          });
+        }
+        return this.#hass.callService('aavara_avoip', 'switch_discrete', {
+          rx: rxTarget,
+          channel: discreteCh,
+          layer: 'audio',
         });
       }
-      if (this.#activeLayer === 'usb' && rx.selectUsb) {
-        const opt = matchSourceOption(tx, rx.selectUsb.attributes?.options);
-        return this.#hass.callService('select', 'select_option', {
-          entity_id: rx.selectUsb.entity_id,
-          option: opt,
+      if (this.#activeLayer === 'usb') {
+        if (rx.selectUsb) {
+          const opt = matchSourceOption(tx, rx.selectUsb.attributes?.options);
+          return this.#hass.callService('select', 'select_option', {
+            entity_id: rx.selectUsb.entity_id,
+            option: opt,
+          });
+        }
+        return this.#hass.callService('aavara_avoip', 'switch_discrete', {
+          rx: rxTarget,
+          channel: discreteCh,
+          layer: 'usb',
         });
       }
       const opt = matchSourceOption(tx, attrs.source_list);
@@ -3176,8 +3210,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     const useModalSnap = this.#shouldUseModalTxSnapshot(model.sources.length);
     this.#syncModalSnapTimer(useModalSnap);
 
-    const hasBreakaway = Boolean(focusedRx.selectVideo || focusedRx.selectAudio || focusedRx.selectUsb);
-    this.#dom.focusLayerBar.hidden = !this.#config.show_breakaway || !hasBreakaway;
+    this.#dom.focusLayerBar.hidden = !this.#config.show_breakaway || model.receivers.length === 0;
     for (const [id, btn] of this.#dom.focusLayerBtns.entries()) {
       btn.setAttribute('aria-pressed', String(id === this.#activeLayer));
     }
@@ -3231,8 +3264,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     this.#dom.matrixLayout.hidden = !hasNodes;
     this.#dom.scenesBar.hidden = !this.#config.show_scenes || model.scenes.length === 0;
 
-    const hasBreakawaySelects = model.receivers.some((r) => r.selectVideo || r.selectAudio || r.selectUsb);
-    this.#dom.layerBar.hidden = !this.#config.show_breakaway || !hasBreakawaySelects;
+    this.#dom.layerBar.hidden = !this.#config.show_breakaway || model.receivers.length === 0;
 
     this.#dom.modeBadge.textContent = model.effectiveMode === 'dante_av' ? 'Dante AV' : 'Matrix CSV';
 

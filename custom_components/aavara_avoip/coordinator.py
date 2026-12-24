@@ -766,16 +766,96 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         else:
             data.source_options = linked_opts
 
-    def resolve_channel_from_option(self, option: str) -> str:
-        """Convert `'0001: Blu-Ray'` or `'1'` to `'0001'`."""
-        s = option.strip()
+    def _find_sender_for_dante_device(self, ddev: DanteDevice) -> SenderNode | None:
+        """Find the PB9700 TX sender corresponding to a Dante TX device."""
+        d_mac, d_hex = _normalize_dante_mac_pair(ddev.id)
+        d_name_lower = ddev.name.lower()
+        for tx in self.data.senders.values():
+            if ddev.ip and tx.ip and ddev.ip == tx.ip:
+                return tx
+            tx_mac = normalize_mac(tx.mac)
+            if tx_mac and ((d_mac and tx_mac == d_mac) or (d_hex and tx_mac in d_hex)):
+                return tx
+            tx_names = {n.lower() for n in (tx.name, tx.raw_name, tx.csv_name) if n}
+            if d_name_lower in tx_names:
+                return tx
+            if tx_mac and tx_mac[-6:] in d_name_lower:
+                return tx
+        return None
+
+    def _find_dante_device_for_sender(self, tx: SenderNode) -> DanteDevice | None:
+        """Find the Dante TX device corresponding to a PB9700 TX sender."""
+        tx_mac = normalize_mac(tx.mac)
+        mac6 = tx_mac[-6:] if tx_mac else ""
+        tx_names = {n.lower() for n in (tx.name, tx.raw_name, tx.csv_name) if n}
+        for ddev in self.data.dante_devices.values():
+            if not ddev.is_tx:
+                continue
+            if tx.ip and ddev.ip and tx.ip == ddev.ip:
+                return ddev
+            d_mac, d_hex = _normalize_dante_mac_pair(ddev.id)
+            if tx_mac and ((d_mac and tx_mac == d_mac) or (d_hex and tx_mac in d_hex)):
+                return ddev
+            d_lower = ddev.name.lower()
+            if d_lower in tx_names or (mac6 and mac6 in d_lower):
+                return ddev
+        return None
+
+    def _resolve_dante_tx_name_for_option(self, option: str) -> str:
+        """Resolve a Dante TX name or traditional option ('0002: Name') to a Dante TX name."""
+        clean = _strip_audio_prefix(option).strip()
+        if ":" in clean:
+            left, right = clean.split(":", 1)
+            left_s, right_s = left.strip(), right.strip()
+            if left_s in self.data.dante_devices:
+                return left_s
+            if not left_s.isdigit():
+                # Could still be a Dante dev:ch pair
+                if right_s and left_s:
+                    return left_s
+        if clean in self.data.dante_devices:
+            return clean
+        # Match against PB9700 senders (e.g. '0002', '0002: 電腦', IP, or name)
+        prefix = clean.split(":", 1)[0].strip()
+        norm_ch = format_channel_id(prefix) if prefix.isdigit() else ""
+        for tx in self.data.senders.values():
+            if (
+                tx.label == clean
+                or tx.name == clean
+                or tx.ip == clean
+                or (norm_ch and tx.channel == norm_ch)
+            ):
+                ddev = self._find_dante_device_for_sender(tx)
+                if ddev:
+                    return ddev.name
+                break
+        return clean.split(":", 1)[0].strip() if ":" in clean and clean.split(":", 1)[0].strip() in self.data.dante_devices else clean
+
+    def _resolve_known_tx_channel(self, option: str) -> str | None:
+        """Resolve a traditional or Dante TX option to a 4-digit PB9700 channel, or None."""
+        s = _strip_audio_prefix(option).strip()
+        if not s:
+            return None
         prefix = s.split(":", 1)[0].strip()
         if prefix.isdigit():
             return format_channel_id(prefix)
         for tx in self.data.senders.values():
             if tx.label == s or tx.name == s or tx.ip == s:
                 return tx.channel
-        return format_channel_id(s)
+        dev_name = prefix
+        ddev = self.data.dante_devices.get(dev_name)
+        if ddev:
+            tx = self._find_sender_for_dante_device(ddev)
+            if tx and tx.channel:
+                return format_channel_id(tx.channel)
+        return None
+
+    def resolve_channel_from_option(self, option: str) -> str:
+        """Convert `'0001: Blu-Ray'`, `'1'`, or a Dante TX name to `'0001'`."""
+        resolved = self._resolve_known_tx_channel(option)
+        if resolved is not None:
+            return resolved
+        return format_channel_id(_strip_audio_prefix(option).strip())
 
     def format_channel_to_option(self, channel: str) -> str | None:
         """Map a 4-digit channel or TX IP back to a TX label in traditional source options."""
@@ -849,7 +929,14 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 return self.data.audio_options
         return self.data.traditional_source_options
 
-    def _build_dante_specs(self, tx_spec: str, *, include_video: bool, audio_only: bool) -> tuple[str, str]:
+    def _build_dante_specs(
+        self,
+        tx_spec: str,
+        *,
+        include_video: bool,
+        audio_only: bool,
+        video_only: bool = False,
+    ) -> tuple[str, str]:
         """Return `(dante_tx_device_name, comma_separated_specs)`."""
         if ":" in tx_spec:
             tx_dev, tx_ch = tx_spec.split(":", 1)
@@ -869,7 +956,9 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         vch = ddev.video_ch_name if ddev else "Video"
 
         specs: list[str] = []
-        if audio_only:
+        if video_only:
+            specs.append(f"3:{tx_dev}:{vch}")
+        elif audio_only:
             specs.extend([f"1:{tx_dev}:{ch1}", f"2:{tx_dev}:{ch2}"])
         elif include_video:
             if self.data.system.dante_indep_audio_enable:
@@ -882,7 +971,7 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         return tx_dev, ",".join(specs)
 
     async def async_select_source(self, rx_key: str, option: str) -> None:
-        """Select AV (or Dante `[Audio]` breakaway) source for a receiver."""
+        """Select AV+USB (or Dante `[Audio]` breakaway) source for a receiver."""
         rx = self.data.receivers.get(rx_key)
         if not rx:
             raise HomeAssistantError(f"Unknown receiver: {rx_key}")
@@ -890,11 +979,12 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if self.data.system.effective_matrix_mode == MATRIX_SOURCE_DANTE and rx.dante_device_name:
             is_audio_only = option.startswith("[Audio] ")
             clean = _strip_audio_prefix(option)
-            if ":" in clean:
+            tx_ch = ""
+            if ":" in clean and clean.split(":", 1)[0].strip() in self.data.dante_devices:
                 tx_dev, tx_ch = clean.split(":", 1)
                 tx_dev, tx_ch = tx_dev.strip(), tx_ch.strip()
             else:
-                tx_dev, tx_ch = clean.strip(), ""
+                tx_dev = self._resolve_dante_tx_name_for_option(clean)
             ddev = self.data.dante_devices.get(tx_dev)
             ch1 = tx_ch or (ddev.audio_tx_names[0] if ddev and ddev.audio_tx_names else "01")
             ch2 = tx_ch or (
@@ -904,6 +994,7 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
             vch = ddev.video_ch_name if ddev else "Video"
 
+            usb_ch: str | None = None
             if is_audio_only:
                 specs = f"1:{tx_dev}:{ch1},2:{tx_dev}:{ch2}"
                 self._set_optimistic(rx_key, "dante_audio", tx_dev)
@@ -914,9 +1005,15 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self._set_optimistic(rx_key, "dante_audio", tx_dev)
                 rx.dante_subscribed_tx = tx_dev
                 rx.dante_subscribed_tx_audio = tx_dev
+                usb_ch = self._resolve_known_tx_channel(clean) or self._resolve_known_tx_channel(tx_dev)
+                if usb_ch and usb_ch.isdigit():
+                    self._set_optimistic(rx_key, "usb", usb_ch)
+                    rx.set_layer_channel("usb", usb_ch)
 
             self.async_set_updated_data(self.data)
             await self.client.async_dante_subscribe(rx.dante_device_name, specs=specs)
+            if usb_ch and usb_ch.isdigit():
+                await self.client.async_switch_channel(rx.ip or rx.rx_label, usb_ch, "u")
             self._schedule_reconcile(delay=1.2, fresh=True)
             return
 
@@ -944,18 +1041,24 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             and rx.dante_device_name
             and layer in ("video", "audio")
         ):
-            clean = _strip_audio_prefix(option)
+            clean = _strip_audio_prefix(option).strip()
             if layer == "audio":
-                tx_dev, specs = self._build_dante_specs(clean, include_video=False, audio_only=True)
+                tx_ch = ""
+                if ":" in clean and clean.split(":", 1)[0].strip() in self.data.dante_devices:
+                    tx_dev, tx_ch = clean.split(":", 1)
+                    tx_spec = f"{tx_dev.strip()}:{tx_ch.strip()}"
+                else:
+                    tx_spec = self._resolve_dante_tx_name_for_option(clean)
+                tx_dev, specs = self._build_dante_specs(tx_spec, include_video=False, audio_only=True)
                 self._set_optimistic(rx_key, "dante_audio", tx_dev)
                 rx.dante_subscribed_tx_audio = tx_dev
             else:
-                tx_dev, specs = self._build_dante_specs(clean, include_video=True, audio_only=False)
+                tx_dev_name = self._resolve_dante_tx_name_for_option(clean)
+                tx_dev, specs = self._build_dante_specs(
+                    tx_dev_name, include_video=True, audio_only=False, video_only=True
+                )
                 self._set_optimistic(rx_key, "dante_video", tx_dev)
                 rx.dante_subscribed_tx = tx_dev
-                if not self.data.system.dante_indep_audio_enable:
-                    self._set_optimistic(rx_key, "dante_audio", tx_dev)
-                    rx.dante_subscribed_tx_audio = tx_dev
 
             self.async_set_updated_data(self.data)
             await self.client.async_dante_subscribe(rx.dante_device_name, specs=specs)
