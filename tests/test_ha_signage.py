@@ -143,8 +143,21 @@ def test_all_ha_python_files_compile_cleanly() -> None:
 
 def test_manifest_and_services_yaml_v140() -> None:
     manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.4.0"
+    assert manifest["version"] == "1.4.1"
     assert manifest["domain"] == "aavara_avoip"
+
+    brand_dir = COMP_DIR / "brand"
+    for fn in (
+        "icon.png",
+        "icon@2x.png",
+        "logo.png",
+        "logo@2x.png",
+        "dark_icon.png",
+        "dark_icon@2x.png",
+        "dark_logo.png",
+        "dark_logo@2x.png",
+    ):
+        assert (brand_dir / fn).is_file(), f"Missing brand asset: {fn}"
 
     services_text = (COMP_DIR / "services.yaml").read_text(encoding="utf-8")
     for svc in ("signage_alert:", "signage_clear:", "signage_alpha:"):
