@@ -13,13 +13,14 @@ Official Home Assistant custom integration (`custom_components/aavara_avoip`) fo
   - Persistent TCP Port `5800` event subscription pushes channel switches, TX channel reassignments, Dante route changes, Scene recalls, CEC/IR events, and matrix mode flips in milliseconds.
   - Background HTTP reconciliation (`5s`–`300s`, default `15s`) catches direct Dante Controller or hardware front-panel button changes automatically.
   - 3.5-second optimistic lock prevents UI snap-back during hardware switching.
-- **Single-Active Dual Matrix Data Source**:
-  - Cleanly switches between **Traditional Matrix Setup / CSV** (`traditional`) and **Dante AV Routing** (`dante_av`).
-  - Only the active matrix source polls and populates TX/RX source options at any time, keeping entities clean and synced bidirectionally with the Master Box (`voice_ctrl.cgi` / Web UI).
+- **Strict Single-Source Matrix Mode (No Mixed Data)**:
+  - Explicitly choose between **Traditional Matrix Setup / CSV Only** (`traditional`) and **Dante AV Only** (`dante_av`) in Home Assistant Integration Options (no Follow Master / Bidirectional Sync).
+  - Switching modes clears all cached data and purges previous TX/RX devices & entities before loading the new source's clean dataset; device names strictly follow CSV (`traditional`) or Dante AV (`dante_av`).
+  - Automatic registry reconciliation prunes stale/ghost duplicate TX or RX nodes created during transient offline polls.
   - Supports **Dante Independent Audio Breakaway** (exposes `[Audio] ...` options in `media_player` source lists, plus `sound_mode` and dedicated `select.<rx>_audio_source`).
 - **Full AV & Pro Control Entities**:
   - `media_player`: Per-RX matrix selector, `sound_mode` audio breakaway, CEC power (`assumed_state: true`).
-  - `select`: Active Matrix Data Source selector + per-RX `video_source`, `audio_source`, `usb_source`, `serial_source`, `ir_source`, `cec_source`.
+  - `select`: Per-RX `video_source`, `audio_source`, `usb_source`, `serial_source`, `ir_source`, `cec_source`.
   - `camera`: On-demand MJPEG preview & snapshot per TX/RX (`:8080`, zero background transcoding/preload).
   - `scene`, `button`, `switch`, `number`, `sensor`, `binary_sensor`, plus Pro-AV services (`send_cec`, `send_ir`, `send_rs232`, `send_osd`, `switch_discrete`, `dante_subscribe`, `yamaha_*`, `bose_*`, `play_follow_audio`).
 - **Follow-RX Audio Proxy & Monitor (`v1.3.0`)**:

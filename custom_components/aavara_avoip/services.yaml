@@ -119,22 +119,6 @@ switch_discrete:
             - ir
             - cec
 
-set_matrix_source:
-  name: Switch Active Matrix Data Source
-  description: Atomically switch active single data source between Matrix Setup/CSV and Dante AV.
-  fields:
-    source:
-      name: Data Source
-      required: true
-      default: "traditional"
-      selector:
-        select:
-          options:
-            - label: "Traditional Matrix Setup / CSV"
-              value: "traditional"
-            - label: "Dante AV Routing"
-              value: "dante_av"
-
 dante_subscribe:
   name: Dante Channel Subscribe
   description: Route a Dante TX channel (or comma-separated specs) to a Dante RX device.

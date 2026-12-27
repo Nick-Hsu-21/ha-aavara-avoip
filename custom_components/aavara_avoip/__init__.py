@@ -31,6 +31,7 @@ from .const import (
     CONF_AUDIO_SIGN_SECRET,
     CONF_ENABLE_AUDIO_SERVICES,
     CONF_HTTP_PORT,
+    CONF_MATRIX_SOURCE_MODE,
     CONF_MJPEG_PORT,
     CONF_POLL_INTERVAL,
     CONF_TCP_PORT,
@@ -40,7 +41,8 @@ from .const import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_TCP_PORT,
     DOMAIN,
-    MATRIX_ACTIVE_SOURCE_OPTIONS,
+    MATRIX_SOURCE_DANTE,
+    MATRIX_SOURCE_TRADITIONAL,
     PLATFORMS,
     SERVICE_BOSE_GAIN,
     SERVICE_BOSE_MUTE,
@@ -53,7 +55,6 @@ from .const import (
     SERVICE_SEND_OSD,
     SERVICE_SEND_RS232,
     SERVICE_SET_DANTE_NAME,
-    SERVICE_SET_MATRIX_SOURCE,
     SERVICE_SIGNAGE_ALERT,
     SERVICE_SIGNAGE_ALPHA,
     SERVICE_SIGNAGE_CLEAR,
@@ -63,7 +64,11 @@ from .const import (
     format_channel_id,
 )
 from .coordinator import AavaraDataUpdateCoordinator
-from .entity import async_ensure_master_device
+from .entity import (
+    async_ensure_master_device,
+    async_purge_node_registries,
+    async_reconcile_registries,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,7 +78,6 @@ ALL_SERVICES = (
     SERVICE_SEND_RS232,
     SERVICE_SEND_OSD,
     SERVICE_SWITCH_DISCRETE,
-    SERVICE_SET_MATRIX_SOURCE,
     SERVICE_DANTE_SUBSCRIBE,
     SERVICE_SET_DANTE_NAME,
     SERVICE_YAMAHA_FADER,
@@ -149,10 +153,6 @@ def _async_register_services(hass: HomeAssistant) -> None:
             return
         await coord.client.async_switch_channel(rx_ref, ch, svc)
         coord._schedule_reconcile(delay=1.0, fresh=True)
-
-    async def _handle_set_matrix_source(call: ServiceCall) -> None:
-        coord = _get_coordinator(hass, call.data.get("entry_id"))
-        await coord.async_set_matrix_data_source(call.data["source"])
 
     async def _handle_dante_subscribe(call: ServiceCall) -> None:
         coord = _get_coordinator(hass, call.data.get("entry_id"))
@@ -273,12 +273,6 @@ def _async_register_services(hass: HomeAssistant) -> None:
         SERVICE_SWITCH_DISCRETE,
         _handle_switch_discrete,
         schema=vol.Schema({vol.Required("rx"): cv.string, vol.Required("channel"): cv.string, vol.Optional("layer", default="video"): vol.In(list(SERVICE_LAYER_MAP.keys())), vol.Optional("entry_id"): cv.string}),
-    )
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_MATRIX_SOURCE,
-        _handle_set_matrix_source,
-        schema=vol.Schema({vol.Required("source"): vol.In(MATRIX_ACTIVE_SOURCE_OPTIONS), vol.Optional("entry_id"): cv.string}),
     )
     hass.services.async_register(
         DOMAIN,
@@ -412,7 +406,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 
 CARD_URL_PATH = "/aavara_avoip/aavara-av-matrix-card.js"
-CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.6"
+CARD_MODULE_URL = f"{CARD_URL_PATH}?v=1.4.7"
 FRONTEND_REGISTERED_KEY = f"{DOMAIN}_frontend_registered"
 
 
@@ -483,6 +477,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             data={**entry.data, CONF_AUDIO_SIGN_SECRET: secrets.token_hex(32)},
         )
 
+    # Auto-migrate legacy "follow_device" (or invalid/missing mode) to explicit single-mode option
+    raw_mode = str(entry.options.get(CONF_MATRIX_SOURCE_MODE, "")).lower()
+    if raw_mode not in (MATRIX_SOURCE_TRADITIONAL, MATRIX_SOURCE_DANTE):
+        migrated_opts = {**entry.options, CONF_MATRIX_SOURCE_MODE: MATRIX_SOURCE_TRADITIONAL}
+        hass.config_entries.async_update_entry(entry, options=migrated_opts)
+
     await _async_register_frontend_card(hass)
     audio_mgr = _async_ensure_audio_proxy(hass)
 
@@ -499,20 +499,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = AavaraDataUpdateCoordinator(hass, entry, client, tcp_port)
     await coordinator.async_config_entry_first_refresh()
     coordinator.master_device_id = async_ensure_master_device(hass, coordinator)
+    async_reconcile_registries(hass, coordinator)
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
     audio_mgr.register_coordinator(entry.entry_id, coordinator)
     prev_options = dict(entry.options)
 
+    def _topology_sig() -> tuple[Any, ...]:
+        return (
+            coordinator.data.system.effective_matrix_mode,
+            tuple(sorted((k, v.name) for k, v in coordinator.data.senders.items())),
+            tuple(sorted((k, v.name) for k, v in coordinator.data.receivers.items())),
+        )
+
+    last_sig = _topology_sig()
+
+    def _on_topology_changed() -> None:
+        nonlocal last_sig
+        cur_sig = _topology_sig()
+        if cur_sig != last_sig:
+            last_sig = cur_sig
+            async_reconcile_registries(hass, coordinator)
+
+    entry.async_on_unload(coordinator.async_add_listener(_on_topology_changed))
+
     async def _on_options_updated(hass_ref: HomeAssistant, updated_entry: ConfigEntry) -> None:
         nonlocal prev_options
         new_opts = dict(updated_entry.options)
+        old_mode = prev_options.get(CONF_MATRIX_SOURCE_MODE)
+        new_mode = new_opts.get(CONF_MATRIX_SOURCE_MODE)
         non_poll_old = {k: v for k, v in prev_options.items() if k != CONF_POLL_INTERVAL}
         non_poll_new = {k: v for k, v in new_opts.items() if k != CONF_POLL_INTERVAL}
         prev_options = new_opts
         if non_poll_old == non_poll_new and CONF_POLL_INTERVAL in new_opts:
             coordinator.set_poll_interval(int(new_opts[CONF_POLL_INTERVAL]))
             return
+        if old_mode != new_mode:
+            # Strict mode switch: wipe all caches & purge previous TX/RX registries before reload
+            coordinator.clear_cached_data()
+            async_purge_node_registries(hass_ref, updated_entry)
         await hass_ref.config_entries.async_reload(updated_entry.entry_id)
 
     coordinator.start_push_listener()

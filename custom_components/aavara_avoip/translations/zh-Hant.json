@@ -60,20 +60,8 @@
   "selector": {
     "matrix_source_mode": {
       "options": {
-        "follow_device": "跟隨主控盒設定（雙向即時同步）",
-        "traditional": "強制使用傳統 Matrix Setup / CSV",
-        "dante_av": "強制使用 Dante AV Routing"
-      }
-    }
-  },
-  "entity": {
-    "select": {
-      "matrix_data_source": {
-        "name": "作用中 Matrix 資料來源",
-        "state": {
-          "traditional": "Matrix Setup / CSV",
-          "dante_av": "Dante AV 路由"
-        }
+        "traditional": "傳統 Matrix Setup / CSV Only",
+        "dante_av": "Dante AV Only"
       }
     }
   }

@@ -8,7 +8,7 @@
  * - iOS MediaPlayback silent-switch unlock (audioSession + Blob WAV) & interrupted call recovery
  */
 
-const CARD_VERSION = '1.4.6';
+const CARD_VERSION = '1.4.7';
 const STORAGE_VOL_KEY = 'aavara_card_audio_vol_v1';
 const STORAGE_OFFSET_KEY = 'aavara_card_av_offset_v1';
 const STORAGE_ENGINE_KEY = 'aavara_card_audio_engine_v1';
@@ -2543,7 +2543,7 @@ class AavaraAvMatrixCard extends HTMLElement {
     const allSelects = allStates.filter((s) => s.entity_id.startsWith('select.'));
     const usedCameraIds = new Set();
 
-    const receivers = rxPlayers.map((mp) => {
+    const rawReceivers = rxPlayers.map((mp) => {
       const attrs = mp.attributes || {};
       const slug = mp.entity_id.replace(/^media_player\./, '');
       const cam = allCameras.find((c) => {
@@ -2579,6 +2579,21 @@ class AavaraAvMatrixCard extends HTMLElement {
       };
     });
 
+    // Deduplicate receivers by stable key / IP / entityId, preferring non-unavailable entities
+    const rxDedup = new Map();
+    for (const rx of rawReceivers) {
+      const dKey = rx.rxKey || rx.ip || rx.entityId;
+      const prev = rxDedup.get(dKey);
+      if (!prev) {
+        rxDedup.set(dKey, rx);
+      } else {
+        const prevAvail = prev.stateObj?.state !== 'unavailable';
+        const curAvail = rx.stateObj?.state !== 'unavailable';
+        if (curAvail && !prevAvail) rxDedup.set(dKey, rx);
+      }
+    }
+    const receivers = Array.from(rxDedup.values());
+
     let txCameras;
     if (this.#config.tx_cameras) {
       txCameras = this.#config.tx_cameras.map((id) => states[id]).filter(Boolean);
@@ -2598,12 +2613,13 @@ class AavaraAvMatrixCard extends HTMLElement {
     const effectiveMode = firstRx?.attributes?.active_matrix_mode || 'traditional';
     const refSourceList = Array.isArray(firstRx?.attributes?.source_list) ? firstRx.attributes.source_list : [];
 
-    const sources = txCameras.map((cam) => {
+    const rawSources = txCameras.map((cam) => {
       const ca = cam.attributes || {};
       const ch = ca.channel ? String(ca.channel).padStart(4, '0') : '';
-      const nodeName = ca.node_name || getFriendlyName(cam).replace(/\s*Video Preview$/i, '');
-      const sourceLabel = ca.source_label || (ch ? `${ch}: ${nodeName}` : nodeName);
       const danteTxName = ca.dante_tx_name || '';
+      const baseNodeName = ca.node_name || getFriendlyName(cam).replace(/\s*Video Preview$/i, '');
+      const nodeName = effectiveMode === 'dante_av' && danteTxName ? danteTxName : baseNodeName;
+      const sourceLabel = ca.source_label || (ch ? `${ch}: ${nodeName}` : nodeName);
       const rawOption = ca.active_source_option || (effectiveMode === 'dante_av' && danteTxName ? danteTxName : sourceLabel);
       const txInfo = {
         key: cam.entity_id,
@@ -2620,6 +2636,21 @@ class AavaraAvMatrixCard extends HTMLElement {
       txInfo.sourceOption = matchSourceOption(txInfo, refSourceList);
       return txInfo;
     });
+
+    // Deduplicate TX sources by stable key / IP / entityId, preferring non-unavailable cameras
+    const txDedup = new Map();
+    for (const tx of rawSources) {
+      const dKey = tx.txKey || tx.ip || tx.key;
+      const prev = txDedup.get(dKey);
+      if (!prev) {
+        txDedup.set(dKey, tx);
+      } else {
+        const prevAvail = prev.camera?.state !== 'unavailable';
+        const curAvail = tx.camera?.state !== 'unavailable';
+        if (curAvail && !prevAvail) txDedup.set(dKey, tx);
+      }
+    }
+    const sources = Array.from(txDedup.values());
 
     if (sources.length === 0 && refSourceList.length > 0) {
       for (const opt of refSourceList) {
@@ -3226,7 +3257,9 @@ class AavaraAvMatrixCard extends HTMLElement {
       ui.card.classList.toggle('offline', !tx.online);
       ui.dot.classList.toggle('online', tx.online);
       ui.nameEl.textContent = tx.nodeName;
-      ui.topTag.textContent = tx.channel ? `CH ${tx.channel}` : 'TX';
+      ui.topTag.textContent = model.effectiveMode === 'dante_av'
+        ? (tx.channel ? `CH ${tx.channel}` : 'Dante TX')
+        : (tx.channel ? `CH ${tx.channel}` : 'TX');
       ui.subMeta.textContent = isRouted ? `目前正在播放 (${this.#activeLayer})` : '點擊切換至此來源';
       ui.previewBtn.setAttribute('aria-label', `Switch ${focusedRx.name} to ${tx.nodeName}`);
       ui.selectBtn.setAttribute('aria-label', `Switch ${focusedRx.name} to ${tx.nodeName}`);
@@ -3318,7 +3351,9 @@ class AavaraAvMatrixCard extends HTMLElement {
       ui.card.classList.toggle('offline', !tx.online);
       ui.dot.classList.toggle('online', tx.online);
       ui.nameEl.textContent = tx.nodeName;
-      ui.topTag.textContent = tx.channel ? `CH ${tx.channel}` : 'TX';
+      ui.topTag.textContent = model.effectiveMode === 'dante_av'
+        ? (tx.channel ? `CH ${tx.channel}` : 'Dante TX')
+        : (tx.channel ? `CH ${tx.channel}` : 'TX');
       ui.subMeta.textContent = isRouted ? `Active (${this.#activeLayer})` : tx.sourceOption;
       ui.previewBtn.setAttribute('aria-label', `Switch to ${tx.nodeName}`);
       ui.selectBtn.setAttribute('aria-label', `Switch to ${tx.nodeName}`);

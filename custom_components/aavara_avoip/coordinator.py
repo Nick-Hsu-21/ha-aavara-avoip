@@ -23,7 +23,6 @@ from .const import (
     EVENT_AAVARA_PUSH,
     MATRIX_SOURCE_DANTE,
     MATRIX_SOURCE_TRADITIONAL,
-    MODE_FOLLOW_DEVICE,
     OPTIMISTIC_LOCK_SECONDS,
     SERVICE_LAYER_MAP,
     format_channel_id,
@@ -119,6 +118,26 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._csv_cache_ts: float | None = None
         self._audio_status_cache: dict[str, dict[str, Any]] = {}
         self._audio_status_cache_ts: float | None = None
+        # Stable key memory prevents minting duplicate IP/channel keys during transient offline polls
+        self._known_tx_keys_by_ip: dict[str, str] = {}
+        self._known_tx_keys_by_ch: dict[str, str] = {}
+        self._known_rx_keys_by_ip: dict[str, str] = {}
+
+    def clear_cached_data(self) -> None:
+        """Clear all cached topology, CSV, scene, audio, lock, and key maps for a clean mode switch."""
+        self._csv_tx_cache = []
+        self._csv_rx_cache = []
+        self._csv_cache_ts = None
+        self._scenes_cache = {}
+        self._scenes_cache_ts = None
+        self._audio_status_cache = {}
+        self._audio_status_cache_ts = None
+        self._optimistic_locks = {}
+        self._known_tx_keys_by_ip = {}
+        self._known_tx_keys_by_ch = {}
+        self._known_rx_keys_by_ip = {}
+        self.data = CoordinatorData()
+        self._force_fresh = True
 
     def start_push_listener(self) -> None:
         """Start persistent TCP 5800 push client."""
@@ -254,26 +273,26 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         elif upper.startswith("EVT TOPOLOGY"):
             # Examples:
-            #   EVT TOPOLOGY VOICE_MATRIX=dante_av INDEP=true
+            #   EVT TOPOLOGY INDEP=true
             #   EVT TOPOLOGY TX_CH 192.168.0.221 CH=0005
-            if "VOICE_MATRIX" in kv:
-                vm = kv["VOICE_MATRIX"].lower()
-                if vm in (MATRIX_SOURCE_TRADITIONAL, MATRIX_SOURCE_DANTE):
-                    self._clear_optimistic_scope("master", "matrix_data_source")
-                    self.data.system.box_matrix_data_source = vm
-                    if self.data.system.ha_mode_setting == MODE_FOLLOW_DEVICE:
-                        self.data.system.effective_matrix_mode = vm
+            # NOTE: VOICE_MATRIX=... is intentionally ignored; HA strictly honors its configured mode.
             if "INDEP" in kv:
                 self._clear_optimistic_scope("master", "dante_indep_audio")
                 self.data.system.dante_indep_audio_enable = kv["INDEP"].lower() in ("true", "1", "y")
-            for tx in self.data.senders.values():
-                if self.data.system.effective_matrix_mode == MATRIX_SOURCE_TRADITIONAL and tx.csv_name:
-                    tx.name = tx.csv_name
-                elif tx.raw_name:
-                    tx.name = tx.raw_name
+            if self.data.system.effective_matrix_mode == MATRIX_SOURCE_TRADITIONAL:
+                for tx in self.data.senders.values():
+                    if tx.csv_name:
+                        tx.name = tx.csv_name
+                    elif tx.raw_name:
+                        tx.name = tx.raw_name
             self._recompute_source_options(self.data)
             self.async_set_updated_data(self.data)
-            self._schedule_reconcile(delay=0.35, fresh=True, refresh_scenes=True, refresh_csv=True)
+            self._schedule_reconcile(
+                delay=0.35,
+                fresh=True,
+                refresh_scenes=True,
+                refresh_csv=(self.data.system.effective_matrix_mode == MATRIX_SOURCE_TRADITIONAL),
+            )
 
         elif upper.startswith("EVT SCENE"):
             scene_id = parts[2] if len(parts) >= 3 else kv.get("ID")
@@ -295,16 +314,12 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             },
         )
 
-    def _resolve_effective_mode(self, box_mode: str) -> tuple[str, str]:
-        ha_setting = str(self.entry.options.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE))
-        opt_box_mode = self._get_optimistic("master", "matrix_data_source")
-        effective_box_mode = opt_box_mode or box_mode
-        if ha_setting in (MATRIX_SOURCE_TRADITIONAL, MATRIX_SOURCE_DANTE):
-            return ha_setting, effective_box_mode
-        return effective_box_mode, effective_box_mode
+    def _resolve_effective_mode(self) -> str:
+        ha_setting = str(self.entry.options.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)).lower()
+        return MATRIX_SOURCE_DANTE if ha_setting == MATRIX_SOURCE_DANTE else MATRIX_SOURCE_TRADITIONAL
 
     async def _async_update_data(self) -> CoordinatorData:
-        """Fetch latest state cleanly with single-active matrix enforcement."""
+        """Fetch latest state cleanly with strict single-mode isolation."""
         force_fresh = self._force_fresh
         self._force_fresh = False
         now = time.monotonic()
@@ -315,23 +330,15 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         except AavaraClientError as err:
             raise UpdateFailed(f"Error communicating with Aavara PB9700 ({self.client.host}): {err}") from err
 
-        # Fallback if firmware didn't include matrix_data_source in /v1/system yet
-        box_matrix = sys_raw.get("matrix_data_source")
+        effective_mode = self._resolve_effective_mode()
+
         indep_audio = sys_raw.get("dante_indep_audio_enable")
-        if box_matrix is None or indep_audio is None:
+        if indep_audio is None and effective_mode == MATRIX_SOURCE_DANTE:
             vs = await self.client.async_get_static_json("voice_state.json")
             if isinstance(vs, dict):
-                box_matrix = box_matrix or vs.get("matrix_data_source", MATRIX_SOURCE_TRADITIONAL)
-                if indep_audio is None:
-                    indep_audio = bool(vs.get("dante_indep_audio_enable", False))
-        box_matrix_str = (
-            MATRIX_SOURCE_DANTE if str(box_matrix).lower() == MATRIX_SOURCE_DANTE else MATRIX_SOURCE_TRADITIONAL
-        )
+                indep_audio = bool(vs.get("dante_indep_audio_enable", False))
         opt_indep = self._get_optimistic("master", "dante_indep_audio")
         effective_indep = bool(opt_indep) if opt_indep is not None else bool(indep_audio)
-
-        effective_mode, box_mode_resolved = self._resolve_effective_mode(box_matrix_str)
-        ha_setting = str(self.entry.options.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE))
 
         sys_info = SystemInfo(
             platform=str(sys_raw.get("platform") or "PB9700 Networked AV"),
@@ -342,10 +349,9 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             mac=normalize_mac(sys_raw.get("mac")),
             uptime_seconds=int(sys_raw.get("uptime_seconds") or 0),
             free_mem_kb=int(sys_raw.get("free_mem_kb") or 0),
-            box_matrix_data_source=box_mode_resolved,
             dante_indep_audio_enable=effective_indep,
             effective_matrix_mode=effective_mode,
-            ha_mode_setting=ha_setting,
+            ha_mode_setting=effective_mode,
         )
 
         # Scenes (TTL cached + invalidated by EVT SCENE / EVT TOPOLOGY / manual refresh)
@@ -374,27 +380,33 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             except AavaraClientError as err:
                 _LOGGER.debug("Scenes fetch skipped cleanly: %s", err)
 
-        # CSV TX/RX settings cache (Matrix Setup / CSV metadata)
-        if force_fresh or self._csv_cache_ts is None or (now - self._csv_cache_ts) > _CSV_CACHE_TTL:
-            tx_csv = await self.client.async_get_static_json("tx_setting.json")
-            rx_csv = await self.client.async_get_static_json("rx_setting.json")
-            if isinstance(tx_csv, list):
-                self._csv_tx_cache = tx_csv
-            if isinstance(rx_csv, list):
-                self._csv_rx_cache = rx_csv
-            self._csv_cache_ts = now
+        raw_senders = dev_raw.get("senders") or []
+        raw_receivers = dev_raw.get("receivers") or []
 
-        senders = self._build_senders(dev_raw.get("senders") or [], effective_mode)
-        receivers = self._build_receivers(dev_raw.get("receivers") or [])
-
-        # Single-active matrix poll: query Dante ONLY when effective mode is dante_av!
         dante_devices: dict[str, DanteDevice] = {}
-        if effective_mode == MATRIX_SOURCE_DANTE:
+        aes67_routes: list[dict[str, str]] = []
+        if effective_mode == MATRIX_SOURCE_TRADITIONAL:
+            # Strict Traditional Matrix Setup / CSV Only: never poll Dante or AES67
+            if force_fresh or self._csv_cache_ts is None or (now - self._csv_cache_ts) > _CSV_CACHE_TTL:
+                tx_csv = await self.client.async_get_static_json("tx_setting.json")
+                rx_csv = await self.client.async_get_static_json("rx_setting.json")
+                if isinstance(tx_csv, list):
+                    self._csv_tx_cache = tx_csv
+                if isinstance(rx_csv, list):
+                    self._csv_rx_cache = rx_csv
+                self._csv_cache_ts = now
+            senders = self._build_traditional_senders(raw_senders)
+            receivers = self._build_traditional_receivers(raw_receivers)
+        else:
+            # Strict Dante AV Only: clear/skip CSV caches; include ONLY Dante AV devices
+            self._csv_tx_cache = []
+            self._csv_rx_cache = []
+            self._csv_cache_ts = None
             dante_raw = await self.client.async_get_dante_devices(cached=not force_fresh)
             dante_devices = self._parse_dante_devices(dante_raw)
-            self._correlate_dante_to_receivers(receivers, dante_devices)
-
-        aes67_routes = await self.client.async_get_aes67_routes() if effective_mode == MATRIX_SOURCE_DANTE else []
+            senders = self._build_dante_senders(dante_devices, raw_senders)
+            receivers = self._build_dante_receivers(dante_devices, raw_receivers)
+            aes67_routes = await self.client.async_get_aes67_routes()
 
         # TX HTTP Audio Stream status cache (best-effort 30s TTL for HA attributes & card badges)
         if force_fresh or self._audio_status_cache_ts is None or (now - self._audio_status_cache_ts) > _AUDIO_STATUS_CACHE_TTL:
@@ -447,32 +459,73 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._recompute_source_options(new_data)
         return new_data
 
-    def _build_senders(self, raw_senders: list[dict[str, Any]], effective_mode: str) -> dict[str, SenderNode]:
+    def _ensure_key_maps(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        """Lazily initialize stable key maps (handles coordinators built via __new__ in tests)."""
+        if not hasattr(self, "_known_tx_keys_by_ip"):
+            self._known_tx_keys_by_ip = {}
+        if not hasattr(self, "_known_tx_keys_by_ch"):
+            self._known_tx_keys_by_ch = {}
+        if not hasattr(self, "_known_rx_keys_by_ip"):
+            self._known_rx_keys_by_ip = {}
+        return self._known_tx_keys_by_ip, self._known_tx_keys_by_ch, self._known_rx_keys_by_ip
+
+    def _build_traditional_senders(self, raw_senders: list[dict[str, Any]]) -> dict[str, SenderNode]:
+        """Build TX senders strictly using Traditional Matrix Setup / CSV names with stable keys."""
+        tx_by_ip_map, tx_by_ch_map, _ = self._ensure_key_maps()
         senders: dict[str, SenderNode] = {}
         by_channel: dict[str, str] = {}
+        by_ip: dict[str, str] = {}
+
+        # Index CSV TX metadata by IP and channel
+        csv_by_ip: dict[str, dict[str, Any]] = {}
+        csv_by_ch: dict[str, dict[str, Any]] = {}
+        for csv_item in self._csv_tx_cache:
+            if not isinstance(csv_item, dict):
+                continue
+            cip = str(csv_item.get("ip") or "").strip()
+            ch_raw = csv_item.get("channel") or csv_item.get("ch") or csv_item.get("id")
+            if cip:
+                csv_by_ip[cip] = csv_item
+            if ch_raw is not None:
+                csv_by_ch[format_channel_id(ch_raw)] = csv_item
+
         for item in raw_senders:
             if not isinstance(item, dict):
                 continue
-            ip = str(item.get("ip") or "")
+            ip = str(item.get("ip") or "").strip()
             mac = normalize_mac(item.get("mac"))
             ch = format_channel_id(item.get("channel"))
-            key = mac or ip or f"ch_{ch}"
+            key = mac or (tx_by_ip_map.get(ip) if ip else None) or tx_by_ch_map.get(ch) or ip or f"ch_{ch}"
             status = str(item.get("status") or "s_srv_on")
-            live_name = str(item.get("name") or f"TX {ch}")
+            live_name = str(item.get("name") or f"TX {ch}").strip()
+
+            csv_match = (csv_by_ip.get(ip) if ip else None) or csv_by_ch.get(ch)
+            csv_name = (
+                str(csv_match.get("name") or csv_match.get("codename") or "").strip()
+                if csv_match
+                else ""
+            )
+            final_name = csv_name or live_name
+
             node = SenderNode(
                 key=key,
-                name=live_name,
+                name=final_name,
                 ip=ip,
                 channel=ch,
                 status=status,
                 mac=mac,
                 online=_is_online_status(status),
                 raw_name=live_name,
+                csv_name=csv_name,
             )
             senders[key] = node
             by_channel[ch] = key
+            if ip:
+                by_ip[ip] = key
+                tx_by_ip_map[ip] = key
+            tx_by_ch_map[ch] = key
 
-        # Merge Matrix Setup / CSV codenames and offline CSV TX entries when available
+        # Include offline CSV TX rows reusing known MAC keys to avoid ghost duplicates
         for csv_item in self._csv_tx_cache:
             if not isinstance(csv_item, dict):
                 continue
@@ -480,54 +533,71 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
             if ch_raw is None:
                 continue
             ch = format_channel_id(ch_raw)
+            ip = str(csv_item.get("ip") or "").strip()
             csv_name = str(csv_item.get("name") or csv_item.get("codename") or "").strip()
-            existing_key = by_channel.get(ch)
+
+            existing_key = (by_ip.get(ip) if ip else None) or by_channel.get(ch)
             if existing_key and existing_key in senders:
                 if csv_name:
                     senders[existing_key].csv_name = csv_name
-                    if effective_mode == MATRIX_SOURCE_TRADITIONAL:
-                        senders[existing_key].name = csv_name
-            elif effective_mode == MATRIX_SOURCE_TRADITIONAL:
-                ip = str(csv_item.get("ip") or "")
-                mac = normalize_mac(csv_item.get("mac"))
-                key = mac or ip or f"ch_{ch}"
-                if key not in senders:
-                    final_name = csv_name or f"TX {ch}"
-                    senders[key] = SenderNode(
-                        key=key,
-                        name=final_name,
-                        ip=ip,
-                        channel=ch,
-                        status="offline",
-                        mac=mac,
-                        online=False,
-                        raw_name=final_name,
-                        csv_name=csv_name,
-                    )
-                    by_channel[ch] = key
+                    senders[existing_key].name = csv_name
+                continue
+
+            mac = normalize_mac(csv_item.get("mac"))
+            key = mac or (tx_by_ip_map.get(ip) if ip else None) or tx_by_ch_map.get(ch) or ip or f"ch_{ch}"
+            if key in senders:
+                continue
+            final_name = csv_name or f"TX {ch}"
+            senders[key] = SenderNode(
+                key=key,
+                name=final_name,
+                ip=ip,
+                channel=ch,
+                status="offline",
+                mac=mac,
+                online=False,
+                raw_name=final_name,
+                csv_name=csv_name,
+            )
+            by_channel[ch] = key
+            if ip:
+                by_ip[ip] = key
+                tx_by_ip_map[ip] = key
+            tx_by_ch_map[ch] = key
 
         return dict(sorted(senders.items(), key=lambda kv: (kv[1].channel, kv[1].name)))
 
-    def _build_receivers(self, raw_receivers: list[dict[str, Any]]) -> dict[str, ReceiverNode]:
+    def _build_traditional_receivers(self, raw_receivers: list[dict[str, Any]]) -> dict[str, ReceiverNode]:
+        """Build RX receivers strictly using Traditional Matrix Setup / CSV names with stable keys."""
+        _, _, rx_by_ip_map = self._ensure_key_maps()
         csv_names_by_ip: dict[str, str] = {}
+        csv_names_by_id: dict[str, str] = {}
         for item in self._csv_rx_cache:
-            if isinstance(item, dict) and item.get("ip"):
-                nm = str(item.get("name") or item.get("codename") or "").strip()
-                if nm:
-                    csv_names_by_ip[str(item["ip"])] = nm
+            if not isinstance(item, dict):
+                continue
+            nm = str(item.get("name") or item.get("codename") or "").strip()
+            if not nm:
+                continue
+            cip = str(item.get("ip") or "").strip()
+            cid = str(item.get("id") or "").strip()
+            if cip:
+                csv_names_by_ip[cip] = nm
+            if cid:
+                csv_names_by_id[cid] = nm
 
         receivers: dict[str, ReceiverNode] = {}
         for idx, item in enumerate(raw_receivers, start=1):
             if not isinstance(item, dict):
                 continue
-            ip = str(item.get("ip") or "")
+            ip = str(item.get("ip") or "").strip()
             mac = normalize_mac(item.get("mac"))
             rx_id = str(item.get("id") or idx)
             rx_label = str(item.get("rx") or f"RX{rx_id}")
-            key = mac or ip or f"rx_{rx_id}"
+            key = mac or (rx_by_ip_map.get(ip) if ip else None) or ip or f"rx_{rx_id}"
             status = str(item.get("status") or "s_srv_on")
             raw_name = str(item.get("name") or "").strip()
-            name = raw_name or csv_names_by_ip.get(ip) or f"RX {rx_id}"
+            csv_name = (csv_names_by_ip.get(ip) if ip else None) or csv_names_by_id.get(rx_id) or ""
+            name = csv_name or raw_name or f"RX {rx_id}"
             receivers[key] = ReceiverNode(
                 key=key,
                 rx_id=rx_id,
@@ -544,6 +614,130 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 channel_ir=format_channel_id(item.get("channel_ir")),
                 channel_cec=format_channel_id(item.get("channel_cec")),
             )
+            if ip:
+                rx_by_ip_map[ip] = key
+        return receivers
+
+    def _match_raw_node_to_dante(
+        self,
+        ddev: DanteDevice,
+        raw_nodes: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Correlate a Dante AV device to its physical PB9700 node for IP/MAC/channel/online metadata."""
+        d_mac, d_hex = _normalize_dante_mac_pair(ddev.id)
+        d_lower = ddev.name.lower()
+        for item in raw_nodes:
+            if not isinstance(item, dict):
+                continue
+            rip = str(item.get("ip") or "").strip()
+            if ddev.ip and rip and ddev.ip == rip:
+                return item
+            rmac = normalize_mac(item.get("mac"))
+            if rmac and ((d_mac and rmac == d_mac) or (d_hex and rmac in d_hex)):
+                return item
+        for item in raw_nodes:
+            if not isinstance(item, dict):
+                continue
+            rmac = normalize_mac(item.get("mac"))
+            if rmac and rmac[-6:] in d_lower:
+                return item
+        return None
+
+    def _build_dante_senders(
+        self,
+        dante_devices: dict[str, DanteDevice],
+        raw_senders: list[dict[str, Any]],
+    ) -> dict[str, SenderNode]:
+        """Build TX senders strictly from Dante AV devices using exact Dante device names."""
+        tx_by_ip_map, tx_by_ch_map, _ = self._ensure_key_maps()
+        senders: dict[str, SenderNode] = {}
+        dante_txs = sorted((d for d in dante_devices.values() if d.is_tx), key=lambda d: d.name.lower())
+
+        for ddev in dante_txs:
+            matched = self._match_raw_node_to_dante(ddev, raw_senders)
+            d_mac, _ = _normalize_dante_mac_pair(ddev.id)
+            ip = str((matched.get("ip") if matched else "") or ddev.ip or "").strip()
+            mac = normalize_mac(matched.get("mac") if matched else None) or d_mac
+            ch = format_channel_id(matched.get("channel") if matched else None)
+            has_ch = bool(matched and matched.get("channel") is not None and str(matched.get("channel")).strip())
+            if not has_ch:
+                ch = ""
+            key = mac or (tx_by_ip_map.get(ip) if ip else None) or ip or f"dante_{ddev.name}"
+            if matched:
+                status = str(matched.get("status") or "s_srv_on")
+                online = _is_online_status(status)
+            else:
+                conn_ok = str(ddev.connectivity or "OK").upper() not in ("OFFLINE", "DISCONNECTED", "DOWN", "ERROR")
+                status = "s_srv_on" if conn_ok else "offline"
+                online = conn_ok
+
+            senders[key] = SenderNode(
+                key=key,
+                name=ddev.name,
+                ip=ip,
+                channel=ch,
+                status=status,
+                mac=mac,
+                online=online,
+                raw_name=ddev.name,
+                csv_name="",
+            )
+            if ip:
+                tx_by_ip_map[ip] = key
+            if ch:
+                tx_by_ch_map[ch] = key
+
+        return dict(sorted(senders.items(), key=lambda kv: kv[1].name.lower()))
+
+    def _build_dante_receivers(
+        self,
+        dante_devices: dict[str, DanteDevice],
+        raw_receivers: list[dict[str, Any]],
+    ) -> dict[str, ReceiverNode]:
+        """Build RX receivers strictly from Dante AV devices using exact Dante device names."""
+        _, _, rx_by_ip_map = self._ensure_key_maps()
+        receivers: dict[str, ReceiverNode] = {}
+        dante_rxs = sorted((d for d in dante_devices.values() if d.is_rx), key=lambda d: d.name.lower())
+
+        for idx, ddev in enumerate(dante_rxs, start=1):
+            matched = self._match_raw_node_to_dante(ddev, raw_receivers)
+            d_mac, _ = _normalize_dante_mac_pair(ddev.id)
+            ip = str((matched.get("ip") if matched else "") or ddev.ip or "").strip()
+            mac = normalize_mac(matched.get("mac") if matched else None) or d_mac
+            rx_id = str(matched.get("id") or idx) if matched else str(idx)
+            rx_label = str(matched.get("rx") or f"RX{rx_id}") if matched else ddev.name
+            key = mac or (rx_by_ip_map.get(ip) if ip else None) or ip or f"dante_{ddev.name}"
+            if matched:
+                status = str(matched.get("status") or "s_srv_on")
+                online = _is_online_status(status)
+            else:
+                conn_ok = str(ddev.connectivity or "OK").upper() not in ("OFFLINE", "DISCONNECTED", "DOWN", "ERROR")
+                status = "s_srv_on" if conn_ok else "offline"
+                online = conn_ok
+
+            receivers[key] = ReceiverNode(
+                key=key,
+                rx_id=rx_id,
+                rx_label=rx_label,
+                name=ddev.name,
+                ip=ip,
+                mac=mac,
+                status=status,
+                online=online,
+                channel_video=format_channel_id(matched.get("channel_video")) if matched else "0001",
+                channel_audio=format_channel_id(matched.get("channel_audio")) if matched else "0001",
+                channel_usb=format_channel_id(matched.get("channel_usb")) if matched else "0001",
+                channel_serial=format_channel_id(matched.get("channel_serial")) if matched else "0001",
+                channel_ir=format_channel_id(matched.get("channel_ir")) if matched else "0001",
+                channel_cec=format_channel_id(matched.get("channel_cec")) if matched else "0001",
+                dante_device_name=ddev.name,
+                dante_subscribed_tx=ddev.subscribed_video_tx,
+                dante_subscribed_tx_audio=ddev.subscribed_audio_tx or ddev.subscribed_video_tx,
+                dante_subscribed_audio_ch=ddev.subscribed_audio_ch,
+            )
+            if ip:
+                rx_by_ip_map[ip] = key
+
         return receivers
 
     def _parse_dante_devices(self, raw_devices: list[dict[str, Any]]) -> dict[str, DanteDevice]:
@@ -752,9 +946,6 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
                         audio_clean_opts.append(spec_label)
                         audio_prefixed_opts.append(f"[Audio] {spec_label}")
 
-        # Fallback if Dante query returned empty temporarily
-        if not linked_opts and trad_opts:
-            linked_opts = trad_opts
         if not audio_clean_opts:
             audio_clean_opts = list(linked_opts)
             audio_prefixed_opts = [f"[Audio] {x}" for x in audio_clean_opts]
@@ -1072,21 +1263,6 @@ class AavaraDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.async_set_updated_data(self.data)
         await self.client.async_switch_channel(rx.ip or rx.rx_label, ch, service)
         self._schedule_reconcile(delay=1.2, fresh=True)
-
-    async def async_set_matrix_data_source(self, source: str) -> None:
-        """Switch active matrix source bidirectionally with the Master controller."""
-        if source not in (MATRIX_SOURCE_TRADITIONAL, MATRIX_SOURCE_DANTE):
-            raise HomeAssistantError(f"Unsupported matrix source: {source}")
-
-        self._set_optimistic("master", "matrix_data_source", source)
-        self.data.system.box_matrix_data_source = source
-        if self.data.system.ha_mode_setting == MODE_FOLLOW_DEVICE:
-            self.data.system.effective_matrix_mode = source
-        self._recompute_source_options(self.data)
-        self.async_set_updated_data(self.data)
-
-        await self.client.async_set_voice_matrix(matrix_source=source)
-        self._schedule_reconcile(delay=0.6, fresh=True, refresh_csv=True)
 
     async def async_set_dante_indep_audio(self, enabled: bool) -> None:
         """Toggle independent Dante audio routing on the Master controller."""

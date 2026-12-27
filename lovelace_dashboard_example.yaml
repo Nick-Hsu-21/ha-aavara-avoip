@@ -9,8 +9,6 @@ views:
       - type: entities
         title: Master Matrix Controller
         entities:
-          - entity: select.aavara_pb9700_master_active_matrix_data_source
-            name: Matrix Data Source (CSV vs Dante)
           - entity: switch.aavara_pb9700_master_dante_independent_audio_breakaway
             name: Dante Independent Audio Breakaway
           - entity: binary_sensor.aavara_pb9700_master_tcp_push_link

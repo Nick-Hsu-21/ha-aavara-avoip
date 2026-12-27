@@ -20,10 +20,9 @@ class SystemInfo:
     mac: str | None = None
     uptime_seconds: int = 0
     free_mem_kb: int = 0
-    box_matrix_data_source: str = MATRIX_SOURCE_TRADITIONAL
     dante_indep_audio_enable: bool = False
     effective_matrix_mode: str = MATRIX_SOURCE_TRADITIONAL
-    ha_mode_setting: str = "follow_device"
+    ha_mode_setting: str = MATRIX_SOURCE_TRADITIONAL
 
 
 @dataclass

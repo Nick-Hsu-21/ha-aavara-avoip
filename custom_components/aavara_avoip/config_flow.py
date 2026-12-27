@@ -44,11 +44,15 @@ from .const import (
     MATRIX_SOURCE_TRADITIONAL,
     MAX_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
-    MODE_FOLLOW_DEVICE,
     normalize_mac,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_matrix_mode(value: Any) -> str:
+    """Map legacy or unknown mode values (such as follow_device) to a valid explicit mode."""
+    return MATRIX_SOURCE_DANTE if str(value or "").lower() == MATRIX_SOURCE_DANTE else MATRIX_SOURCE_TRADITIONAL
 
 
 def _user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
@@ -65,7 +69,7 @@ def _user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
             vol.Required(CONF_USE_HTTPS, default=d.get(CONF_USE_HTTPS, False)): bool,
             vol.Optional(
                 CONF_MATRIX_SOURCE_MODE,
-                default=d.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE),
+                default=_normalize_matrix_mode(d.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)),
             ): vol.In(DATA_SOURCE_MODE_OPTIONS),
         }
     )
@@ -111,7 +115,9 @@ class AavaraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
 
-                matrix_mode = cleaned.pop(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE)
+                matrix_mode = _normalize_matrix_mode(
+                    cleaned.pop(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)
+                )
                 cleaned[CONF_AUDIO_SIGN_SECRET] = secrets.token_hex(32)
                 return self.async_create_entry(
                     title=f"Aavara PB9700 ({host})",
@@ -199,7 +205,7 @@ class AavaraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 title=getattr(self, "_discovered_title", f"Aavara PB9700 ({cfg[CONF_HOST]})"),
                 data=entry_data,
                 options={
-                    CONF_MATRIX_SOURCE_MODE: MODE_FOLLOW_DEVICE,
+                    CONF_MATRIX_SOURCE_MODE: MATRIX_SOURCE_TRADITIONAL,
                     CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL,
                     CONF_MJPEG_PORT: DEFAULT_MJPEG_PORT,
                     CONF_AUDIO_PORT: DEFAULT_AUDIO_PORT,
@@ -223,7 +229,9 @@ class AavaraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         defaults = {
             **entry.data,
-            CONF_MATRIX_SOURCE_MODE: entry.options.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE),
+            CONF_MATRIX_SOURCE_MODE: _normalize_matrix_mode(
+                entry.options.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)
+            ),
         }
 
         if user_input is not None:
@@ -231,7 +239,12 @@ class AavaraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             cleaned = {**user_input, CONF_HOST: host}
             _, errors = await self._validate_connection(cleaned)
             if not errors:
-                matrix_mode = cleaned.pop(CONF_MATRIX_SOURCE_MODE, entry.options.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE))
+                matrix_mode = _normalize_matrix_mode(
+                    cleaned.pop(
+                        CONF_MATRIX_SOURCE_MODE,
+                        entry.options.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL),
+                    )
+                )
                 new_options = {**entry.options, CONF_MATRIX_SOURCE_MODE: matrix_mode}
                 return self.async_update_reload_and_abort(
                     entry,
@@ -274,13 +287,9 @@ class AavaraOptionsFlowHandler(config_entries.OptionsFlow):
                     entry,
                     data={**entry.data, CONF_AUDIO_SIGN_SECRET: secrets.token_hex(32)},
                 )
-            selected_mode = new_opts.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE)
-            coordinator = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
-            if coordinator and selected_mode in (MATRIX_SOURCE_TRADITIONAL, MATRIX_SOURCE_DANTE):
-                try:
-                    await coordinator.async_set_matrix_data_source(selected_mode)
-                except Exception as err:
-                    _LOGGER.debug("Box sync on options save failed: %s", err)
+            new_opts[CONF_MATRIX_SOURCE_MODE] = _normalize_matrix_mode(
+                new_opts.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)
+            )
             return self.async_create_entry(title="", data=new_opts)
 
         opts = entry.options
@@ -288,7 +297,9 @@ class AavaraOptionsFlowHandler(config_entries.OptionsFlow):
             {
                 vol.Required(
                     CONF_MATRIX_SOURCE_MODE,
-                    default=opts.get(CONF_MATRIX_SOURCE_MODE, MODE_FOLLOW_DEVICE),
+                    default=_normalize_matrix_mode(
+                        opts.get(CONF_MATRIX_SOURCE_MODE, MATRIX_SOURCE_TRADITIONAL)
+                    ),
                 ): vol.In(DATA_SOURCE_MODE_OPTIONS),
                 vol.Required(
                     CONF_POLL_INTERVAL,

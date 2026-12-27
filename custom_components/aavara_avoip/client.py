@@ -217,13 +217,10 @@ class AavaraApiClient:
     async def async_set_voice_matrix(
         self,
         *,
-        matrix_source: str | None = None,
         dante_indep_audio: bool | None = None,
     ) -> dict[str, Any]:
-        """Synchronize matrix source / Dante breakaway flag cleanly on the Master box."""
+        """Update Dante independent audio breakaway flag on the Master box."""
         form: dict[str, str] = {}
-        if matrix_source is not None:
-            form["matrix_data_source"] = matrix_source
         if dante_indep_audio is not None:
             form["dante_indep_audio_enable"] = "true" if dante_indep_audio else "false"
         if not form:
